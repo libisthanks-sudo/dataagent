@@ -63,6 +63,8 @@ class TrustServiceImpl(TrustService):
                         "columns": list(result.columns),
                         "rows": result.rows,
                         "truncated": result.truncated,
+                        "total_rows": result.total_rows or result.row_count,
+                        "aggregates": dict(result.aggregates),
                     },
                     row_count=result.row_count,
                     duration_ms=result.duration_ms,
@@ -99,6 +101,12 @@ class TrustServiceImpl(TrustService):
                     status=entry.status,
                     error=entry.error,
                     step_type=entry.step_type,
+                    total_rows=int(output.get("total_rows") or entry.row_count or 0),
+                    aggregates={
+                        str(key): float(value)
+                        for key, value in (output.get("aggregates") or {}).items()
+                        if isinstance(value, (int, float)) and not isinstance(value, bool)
+                    },
                 )
             )
         return results

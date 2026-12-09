@@ -74,6 +74,7 @@ class ContextBuilder:
         filters: list[dict[str, Any]] | None = None,
         history: list[dict[str, str]] | None = None,
         repair_note: str | None = None,
+        metric_context: str | None = None,
     ) -> list[dict[str, str]]:
         system = PLAN_SYSTEM_PROMPT
         system_tokens = estimate_tokens(system)
@@ -94,6 +95,12 @@ class ContextBuilder:
         # 问题放在最前面：即使触发预算截断，也绝不丢用户问题
         final_text = (
             f"## 用户问题\n{question}\n\n## 列画像\n{digest}"
+            + (
+                f"\n\n## 当前分析指标（多轮上下文）\n{metric_context}"
+                "（未点名指标时沿用；归因/异动不要继承时间筛选，否则只剩 1 个周期）"
+                if metric_context
+                else ""
+            )
             + (f"\n\n## 已应用的筛选（多轮上下文）\n{filters_text}" if filters_text else "")
             + (f"\n\n## 输入修正提示\n{repair_note}" if repair_note else "")
         )

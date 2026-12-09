@@ -314,6 +314,10 @@ dim_delta_{index} AS (
 
         ctes = "\n,\n".join(cte_parts)
         unioned = "\nUNION ALL\n".join(union_parts)
+        # top_k 截断会把尾部成员丢掉，导致 ΣΔ_i ≠ dimension_delta、瀑布图与
+        # 证据表无法对账；这里为被截断成员补一行「其他」汇总桶，保证输出
+        # 成员可加性恒等成立。period_count 是**筛选后**的周期数，供 insight
+        # 发现「继承时间筛选后只剩 1 个周期」的虚假变化。
         return f"""WITH base AS (
   SELECT *, {time_expr} AS "__period" FROM {previous}{period_filter}
 ),
@@ -329,13 +333,34 @@ scored AS (
          SUM(abs("delta")) OVER (PARTITION BY "dimension") AS "dimension_gross",
          row_number() OVER (
            PARTITION BY "dimension" ORDER BY abs("delta") DESC NULLS LAST
-         ) AS "__rank"
+         ) AS "__rank",
+         "__period_count"
   FROM unioned
+  CROSS JOIN (
+    SELECT count(DISTINCT "__period") AS "__period_count" FROM base
+  ) AS "__periods"
+),
+final AS (
+  SELECT "dimension", "member", "current_value", "previous_value", "delta",
+         "contribution", "dimension_delta", "dimension_gross", "__period_count"
+  FROM scored
+  WHERE "__rank" <= {step.top_k}
+  UNION ALL
+  SELECT "dimension", '其他' AS "member",
+         SUM("current_value") AS "current_value",
+         SUM("previous_value") AS "previous_value",
+         SUM("delta") AS "delta",
+         SUM("delta") / NULLIF(MAX("dimension_gross"), 0) AS "contribution",
+         MAX("dimension_delta") AS "dimension_delta",
+         MAX("dimension_gross") AS "dimension_gross",
+         MAX("__period_count") AS "__period_count"
+  FROM scored
+  WHERE "__rank" > {step.top_k}
+  GROUP BY "dimension"
 )
 SELECT "dimension", "member", "current_value", "previous_value", "delta", "contribution",
-       "dimension_delta", "dimension_gross"
-FROM scored
-WHERE "__rank" <= {step.top_k}
+       "dimension_delta", "dimension_gross", "__period_count" AS "period_count"
+FROM final
 ORDER BY "dimension", abs("delta") DESC NULLS LAST"""
 
     # ------------------------------------------------------------------

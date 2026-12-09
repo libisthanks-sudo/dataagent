@@ -31,8 +31,10 @@ from app.domain.execution.plan import (
     AnalysisPlan,
     AnomalyDetectStep,
     AttributeStep,
+    ComparePeriodStep,
     DrilldownStep,
     FilterStep,
+    GroupAggStep,
     plan_hash,
     plan_preview,
     plan_summary,
@@ -520,13 +522,14 @@ class OrchestratorServiceImpl:
             profile = build_dataset_profile(profile_dict)
             history = self._recent_history(db, chat.id)
             filters = list(chat.filters or [])
+            metric_context = chat.metric_context
 
             user_message = ChatMessage(session_id=chat.id, role="user", content=content)
             db.add(user_message)
             db.flush()
 
             plan, degraded, notes = self._generate_plan(
-                content, profile, profile_dict, history, filters
+                content, profile, profile_dict, history, filters, metric_context
             )
             plan_data = plan_to_dict(plan)
             compiled = self.execution.compile(plan_data, profile_dict)
@@ -865,7 +868,7 @@ class OrchestratorServiceImpl:
                     "rows": [
                         [row.get(column) for column in display.columns] for row in display.rows
                     ],
-                    "total_rows": display.row_count,
+                    "total_rows": display.total_rows or display.row_count,
                     "truncated": display.truncated,
                 },
             )
@@ -948,6 +951,7 @@ class OrchestratorServiceImpl:
                 plan_record.updated_at = _now()
             if chat is not None:
                 _merge_filters(chat, plan)
+                _merge_metric_context(chat, plan)
                 db.add(
                     ChatMessage(
                         session_id=session_id,
@@ -1083,12 +1087,15 @@ class OrchestratorServiceImpl:
         profile_dict: dict[str, Any],
         history: list[dict[str, str]],
         filters: list[dict[str, Any]],
+        metric_context: str | None = None,
     ) -> tuple[AnalysisPlan, bool, list[str]]:
         notes: list[str] = []
         llm_configured = self.llm is not None
         if llm_configured and self._llm_available():
             try:
-                plan = self._llm_plan(question, profile, profile_dict, history, filters)
+                plan = self._llm_plan(
+                    question, profile, profile_dict, history, filters, metric_context
+                )
                 self._mark_llm_success()
                 return plan, False, notes
             except (LLMError, PlanValidationError, PlanGenerationError) as exc:
@@ -1096,14 +1103,34 @@ class OrchestratorServiceImpl:
                 self._mark_llm_failure(exc)
                 notes.append("LLM 计划生成不可用，已切换到规则模板：" + _brief(exc))
                 return self._template_plan(
-                    question, profile, profile_dict, filters, notes, degraded=True
+                    question,
+                    profile,
+                    profile_dict,
+                    filters,
+                    notes,
+                    degraded=True,
+                    metric_context=metric_context,
                 )
         if llm_configured:
             notes.append("LLM 连续失败，已进入引导式降级；恢复后会自动切回对话模式。")
             return self._template_plan(
-                question, profile, profile_dict, filters, notes, degraded=True
+                question,
+                profile,
+                profile_dict,
+                filters,
+                notes,
+                degraded=True,
+                metric_context=metric_context,
             )
-        return self._template_plan(question, profile, profile_dict, filters, notes, degraded=False)
+        return self._template_plan(
+            question,
+            profile,
+            profile_dict,
+            filters,
+            notes,
+            degraded=False,
+            metric_context=metric_context,
+        )
 
     def _template_plan(
         self,
@@ -1114,9 +1141,10 @@ class OrchestratorServiceImpl:
         notes: list[str],
         *,
         degraded: bool,
+        metric_context: str | None = None,
     ) -> tuple[AnalysisPlan, bool, list[str]]:
         try:
-            template = self.template_planner.build(question, profile, filters)
+            template = self.template_planner.build(question, profile, filters, metric_context)
             self.execution.validate(plan_to_dict(template.plan), profile_dict)
         except PlanValidationError as template_exc:
             raise PlanGenerationError(
@@ -1136,10 +1164,15 @@ class OrchestratorServiceImpl:
         profile_dict: dict[str, Any],
         history: list[dict[str, str]],
         filters: list[dict[str, Any]],
+        metric_context: str | None = None,
     ) -> AnalysisPlan:
         assert self.llm is not None
         messages = self.context_builder.plan_messages(
-            dataset=profile, question=question, filters=filters, history=history
+            dataset=profile,
+            question=question,
+            filters=filters,
+            history=history,
+            metric_context=metric_context,
         )
         repair_note: str | None = None
         attempts = 0
@@ -1155,6 +1188,7 @@ class OrchestratorServiceImpl:
                     filters=filters,
                     history=history,
                     repair_note=repair_note,
+                    metric_context=metric_context,
                 )
             response = self.llm.complete(
                 messages, json_schema=AnalysisPlan.model_json_schema(), budget=budget
@@ -1429,12 +1463,12 @@ class OrchestratorServiceImpl:
         if final.step_type == "attribute" or ("dimension" in columns and "contribution" in columns):
             return _describe_attribute(columns, rows)
         # anomaly_detect 的结果同时含 change_rate 列，必须先按异动结果描述，
-        # 否则会被误当成 compare_period 输出「当期（None）—。」
+        # 否则会被误当成 compare_period 输出「当期（None）—。」。
         if final.step_type == "anomaly_detect" or "is_anomaly" in columns:
             return _describe_anomaly(columns, rows)
         if final.step_type == "compare_period" or "change_rate" in columns:
             return _describe_compare(columns, rows)
-        return _describe_table(question, columns, rows, plan)
+        return _describe_table(question, final, plan)
 
     # ==================================================================
     # 数据装载 / job 状态机 / SSE
@@ -1643,7 +1677,12 @@ def _with_share(question: str, result: ExecutionStepResult) -> ExecutionStepResu
     if len(numeric_columns) != 1:
         return result
     metric = numeric_columns[0]
-    total = sum(row.get(metric) or 0 for row in result.rows)
+    # 截断结果的占比必须基于全量合计（SQL 聚合）；拿不到全量合计时不展示占比，
+    # 避免用前 N 行之和算出错误份额。
+    aggregate = (result.aggregates or {}).get(metric)
+    if aggregate is None and result.truncated:
+        return result
+    total = aggregate if aggregate is not None else sum(row.get(metric) or 0 for row in result.rows)
     if not total:
         return result
     rows = [{**row, "占比": round((row.get(metric) or 0) / total, 6)} for row in result.rows]
@@ -1736,6 +1775,29 @@ def _merge_filters(chat: ChatSession, plan: AnalysisPlan) -> None:
     chat.filters = merged
 
 
+def _merge_metric_context(chat: ChatSession, plan: AnalysisPlan) -> None:
+    """把本轮分析的指标写入会话上下文，供下一轮未点名指标时继承。"""
+    metric = _plan_metric(plan)
+    if metric:
+        chat.metric_context = metric
+
+
+def _plan_metric(plan: AnalysisPlan) -> str | None:
+    """从计划中提取本轮分析指标（优先洞察步骤，其次分组聚合）。"""
+    for step in plan.steps:
+        if isinstance(step, AttributeStep | AnomalyDetectStep | ComparePeriodStep):
+            return step.metric
+        if isinstance(step, DrilldownStep):
+            if step.metric:
+                return step.metric
+            continue
+        if isinstance(step, GroupAggStep):
+            for metric in step.metrics:
+                if metric.column:
+                    return metric.column
+    return None
+
+
 def _format_number(value: Any) -> str:
     if value is None:
         return "—"
@@ -1765,12 +1827,36 @@ def _display_metric(column: str) -> str:
     return column
 
 
+def _result_total(
+    result: ExecutionStepResult, metric: str, rows: list[dict[str, Any]]
+) -> float | None:
+    """指标合计：优先 SQL 聚合（截断后仍可信），否则未截断时按行求和。"""
+    aggregate = (result.aggregates or {}).get(metric)
+    if aggregate is not None:
+        return float(aggregate)
+    if result.truncated:
+        return None
+    return float(sum(row.get(metric) for row in rows if isinstance(row.get(metric), (int, float))))
+
+
+def _result_total_rows(result: ExecutionStepResult, rows: list[dict[str, Any]]) -> int:
+    """真实行数（截断前）；旧轨迹没有 total_rows 时回退 row_count。"""
+    total = int(result.total_rows or result.row_count or 0)
+    return max(total, len(rows))
+
+
 def _describe_table(
     question: str,
-    columns: list[str],
-    rows: list[dict[str, Any]],
+    result: ExecutionStepResult,
     plan: AnalysisPlan,
 ) -> str:
+    """S1 结果摘要：行数用**真实总数**，合计优先用 SQL 侧聚合。
+
+    执行器只把前 50 行交给展示层；若用 ``len(rows)`` 当总行数、用展示行求和
+    当合计，>50 组的分组问数会给出错误的总量与「共 50 行」的假象。
+    """
+    columns = result.columns or (list(result.rows[0]) if result.rows else [])
+    rows = result.rows
     numeric_columns = [
         column
         for column in columns
@@ -1785,9 +1871,10 @@ def _describe_table(
     if metric is None:
         return f"分析完成，返回 {len(rows)} 行结果（{'、'.join(columns)}）。"
     metric_label = _display_metric(metric)
-    total = sum(row.get(metric) for row in rows if isinstance(row.get(metric), (int, float)))
+    total = _result_total(result, metric, rows)
     if len(rows) == 1 and category is None:
         return f"「{metric_label}」为 {_format_number(rows[0].get(metric))}。"
+    total_rows = _result_total_rows(result, rows)
 
     wants_share = any(hint in question for hint in ("占比", "比例", "份额", "分布"))
     parts: list[str] = []
@@ -1800,12 +1887,17 @@ def _describe_table(
             parts.append(f"{label} {_format_number(value)}")
     prefix = f"按「{category}」汇总" if category else "汇总"
     summary = f"{prefix}「{metric_label}」：{'；'.join(parts)}"
-    if len(rows) > 8:
-        summary += f"…（共 {len(rows)} 行，已展示前 8 行）"
-    if category and total:
+    shown = min(len(rows), 8)
+    if total_rows > shown:
+        summary += f"…（共 {total_rows} 行，已展示前 {shown} 行）"
+    if category and total is not None:
         summary += f"。合计 {_format_number(total)}"
-        if wants_share:
-            summary += "，占比按各行合计计算"
+        if result.truncated and not result.aggregates:
+            summary += "（结果已截断，合计按展示行计算，可能不完整）"
+        elif wants_share:
+            summary += "，占比按全量合计计算"
+    elif result.truncated:
+        summary += "。结果已截断，完整合计请通过导出/证据表核对"
     summary += f"。分析口径：{plan_summary(plan)}"
     return summary
 
@@ -1832,13 +1924,17 @@ def _describe_anomaly(columns: list[str], rows: list[dict[str, Any]]) -> str:
     if not rows:
         return "异动检测结果为空。"
     anomalies = [row for row in rows if row.get("is_anomaly")]
-    latest = rows[-1]
+    # 以周期值本身取最新，而不是依赖数组顺序（避免截断/重排后错位）
+    latest = max(rows, key=lambda row: str(row.get("period") or ""))
     base = (
         f"最近周期（{latest.get('period')}）{_format_number(latest.get('value'))}，"
         f"环比 {_format_rate(latest.get('change_rate'))}"
     )
     if anomalies:
-        names = "、".join(str(row.get("period")) for row in anomalies[-5:])
+        names = "、".join(
+            str(row.get("period"))
+            for row in sorted(anomalies, key=lambda row: str(row.get("period") or ""))[-5:]
+        )
         return base + f"；检测到异动周期：{names}（阈值判定见轨迹）。"
     return base + "；按当前阈值未检测到显著异动。"
 
@@ -1846,10 +1942,28 @@ def _describe_anomaly(columns: list[str], rows: list[dict[str, Any]]) -> str:
 def _describe_attribute(columns: list[str], rows: list[dict[str, Any]]) -> str:
     if not rows:
         return "贡献度分解结果为空。"
+    period_counts = [row.get("period_count") for row in rows if row.get("period_count") is not None]
+    effective_periods = max(period_counts) if period_counts else None
     by_dimension: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         by_dimension.setdefault(str(row.get("dimension") or "维度"), []).append(row)
-    lines: list[str] = []
+    if effective_periods is not None and effective_periods < 2:
+        # 筛选后只剩一个周期：没有「变化」可言，明确降级为截面值
+        lines: list[str] = []
+        for dimension, items in by_dimension.items():
+            ordered = sorted(
+                items, key=lambda item: abs(item.get("current_value") or 0), reverse=True
+            )[:3]
+            parts = [
+                f"{item.get('member')} {_format_number(item.get('current_value'))}"
+                for item in ordered
+            ]
+            lines.append(f"「{dimension}」：" + "；".join(parts))
+        return (
+            f"筛选范围内仅有 {effective_periods} 个周期，无法构成时间对比；"
+            "以下为截面分布（各成员当期值，不是变化贡献）：" + "。".join(lines) + "。"
+        )
+    lines = []
     for dimension, items in by_dimension.items():
         ordered = sorted(
             items,
@@ -1916,6 +2030,12 @@ def _result_from_trace(item: dict[str, Any]) -> ExecutionStepResult:
         status=str(item.get("status") or "succeeded"),
         error=item.get("error"),
         step_type=str(item.get("step_type") or ""),
+        total_rows=int(output.get("total_rows") or item.get("row_count") or 0),
+        aggregates={
+            str(key): float(value)
+            for key, value in (output.get("aggregates") or {}).items()
+            if isinstance(value, (int, float)) and not isinstance(value, bool)
+        },
     )
 
 
@@ -1979,6 +2099,10 @@ def _append_insight_summary(answer: str, insights: dict[str, Any]) -> str:
         lines.append("异动判定：" + str(anomaly["conclusion"]))
     attribution = insights.get("attribution")
     if isinstance(attribution, dict):
+        if attribution.get("degraded"):
+            lines.append(
+                "归因降级：筛选后周期数不足 2 个，已按截面分析处理，未把整期值当作变化贡献。"
+            )
         ranking = attribution.get("dimension_ranking") or []
         if ranking:
             parts = []

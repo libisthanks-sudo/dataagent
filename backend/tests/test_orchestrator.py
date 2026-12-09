@@ -473,6 +473,135 @@ def test_anomaly_only_plan_describes_anomaly_not_compare(app, sales_dataset) -> 
         assert "异动" in answer.content
 
 
+def test_multi_turn_metric_context_is_inherited(app, sales_dataset) -> None:
+    """回归高 2：第二轮未点名指标时沿用第一轮指标，不静默换成收入。"""
+    orchestrator, user, session = _create_session(app, sales_dataset)
+    first = orchestrator.on_user_message(user, session["id"], "为什么华东订单数降了")
+    with app.state.session_factory() as db:
+        first_plan = db.get(PlanRecord, first["plan"]["id"])
+        attribute = next(step for step in first_plan.plan["steps"] if step["type"] == "attribute")
+        assert attribute["metric"] == "订单数"
+    orchestrator.confirm_plan(user, session["id"], first["plan"]["id"], approved=True)
+    with app.state.session_factory() as db:
+        assert db.get(ChatSession, session["id"]).metric_context == "订单数"
+
+    second = orchestrator.on_user_message(user, session["id"], "渠道里什么产品掉的")
+    with app.state.session_factory() as db:
+        second_plan = db.get(PlanRecord, second["plan"]["id"])
+        attribute = next(step for step in second_plan.plan["steps"] if step["type"] == "attribute")
+        assert attribute["metric"] == "订单数"
+    orchestrator.confirm_plan(user, session["id"], second["plan"]["id"], approved=True)
+    assert app.state.event_bus.replay(session["id"])[-1]["data"]["status"] == "succeeded"
+
+
+def test_change_question_drops_inherited_time_filter(app, sales_dataset) -> None:
+    """回归高 3：「上月各区域收入 → 其中各区域为什么变化」不得继承月份筛选。"""
+    orchestrator, user, session = _create_session(app, sales_dataset)
+    first = orchestrator.on_user_message(user, session["id"], "上月各区域收入")
+    orchestrator.confirm_plan(user, session["id"], first["plan"]["id"], approved=True)
+    with app.state.session_factory() as db:
+        assert {"column": "月份", "op": "eq", "value": "2026-04"} in (
+            db.get(ChatSession, session["id"]).filters or []
+        )
+
+    second = orchestrator.on_user_message(user, session["id"], "其中各区域为什么变化")
+    plan = second["plan"]
+    assert plan is not None
+    with app.state.session_factory() as db:
+        record = db.get(PlanRecord, plan["id"])
+        filters = [step["condition"] for step in record.plan["steps"] if step["type"] == "filter"]
+        assert all(condition["column"] != "月份" for condition in filters)
+        assert "anomaly_detect" in [step["type"] for step in record.plan["steps"]]
+        assert "attribute" in [step["type"] for step in record.plan["steps"]]
+    orchestrator.confirm_plan(user, session["id"], plan["id"], approved=True)
+    assert app.state.event_bus.replay(session["id"])[-1]["data"]["status"] == "succeeded"
+
+
+def test_describe_table_uses_true_total_rows_and_sql_aggregate() -> None:
+    """回归高 4：>50 组时结论用真实行数与 SQL 全量合计，而不是展示行之和。"""
+    from app.domain.execution.plan import parse_plan
+    from app.domain.interfaces import ExecutionStepResult
+    from app.domain.orchestrator.service import _describe_table
+
+    plan = parse_plan(
+        {
+            "table": "销售明细",
+            "steps": [
+                {
+                    "id": "step_1",
+                    "type": "group_agg",
+                    "dimensions": ["区域", "渠道", "产品"],
+                    "metrics": [{"column": "收入", "function": "sum"}],
+                }
+            ],
+        }
+    )
+    rows = [
+        {"区域": f"区域{index}", "渠道": "电商", "产品": "产品A", "收入_sum": 1000.0}
+        for index in range(8)
+    ]
+    result = ExecutionStepResult(
+        step_id="step_3",
+        sql="",
+        rows=rows,
+        row_count=144,
+        truncated=True,
+        duration_ms=1,
+        columns=["区域", "渠道", "产品", "收入_sum"],
+        step_type="sort",
+        total_rows=144,
+        aggregates={"收入_sum": 605_476.95},
+    )
+    text = _describe_table("上月各区域各渠道各产品收入", result, plan)
+    assert "共 144 行" in text
+    assert "605,476.95" in text  # 全量合计
+    assert "205,423.95" not in text  # 前 50 行之和的错误合计
+
+
+def test_waterfall_bars_reconcile_with_total(app, sales_dataset) -> None:
+    """回归高 5：瀑布图柱累计与「合计」柱一致（含「其他」合并桶）。"""
+    from app.domain.interfaces import ExecutionStepResult
+    from app.domain.presentation import PresentationServiceImpl
+
+    rows = [
+        {
+            "dimension": "区域",
+            "member": f"区域{index}",
+            "current_value": 0,
+            "previous_value": 0,
+            "delta": delta,
+            "contribution": 0,
+            "dimension_delta": 60.0,
+            "dimension_gross": 260.0,
+        }
+        for index, delta in enumerate([100.0, -60.0, 40.0, -30.0, 20.0, -10.0])
+    ]
+    result = ExecutionStepResult(
+        step_id="step_1",
+        sql="",
+        rows=rows,
+        row_count=len(rows),
+        truncated=False,
+        duration_ms=1,
+        columns=list(rows[0]),
+        step_type="attribute",
+    )
+    chart = PresentationServiceImpl().to_chart_spec(result)
+    option = chart["option"]
+    categories = option["xAxis"]["data"]
+    series = {item["name"]: item["data"] for item in option["series"]}
+    assert categories[-1] == "合计"
+    signed = 0.0
+    for index in range(len(categories) - 1):
+        positive = series["增加"][index]
+        negative = series["减少"][index]
+        if positive != "-":
+            signed += positive
+        if negative != "-":
+            signed -= negative
+    assert signed == pytest.approx(60.0)  # 柱累计 == 合计柱
+
+
 def test_export_only_plan_reports_exported_rows_and_share_hides_detail(app, sales_dataset) -> None:
     """S2 取数计划不能回答「结果为空」；分享回放/轨迹不得暴露取数原始明细。"""
     orchestrator, user, session = _create_session(app, sales_dataset)

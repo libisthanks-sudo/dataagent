@@ -613,6 +613,80 @@ def test_attribute_outputs_dimension_totals(tmp_path: Path) -> None:
         assert delta_sum == pytest.approx(items[0]["dimension_delta"])
 
 
+def test_attribute_top_k_collapses_tail_members_into_other_bucket(tmp_path: Path) -> None:
+    """top_k 截断不能丢成员：尾部成员进「其他」桶，保持 ΣΔ_i = dimension_delta。"""
+    import duckdb
+
+    path = tmp_path / "six_regions.parquet"
+    connection = duckdb.connect()
+    try:
+        connection.execute('CREATE TABLE "table_1" (月份 VARCHAR, 区域 VARCHAR, 收入 DOUBLE)')
+        deltas = {
+            "甲区": 100.0,
+            "乙区": -60.0,
+            "丙区": 40.0,
+            "丁区": -30.0,
+            "戊区": 20.0,
+            "己区": -10.0,
+        }
+        rows = []
+        for region, delta in deltas.items():
+            rows.append(("2026-03", region, 1000.0))
+            rows.append(("2026-04", region, 1000.0 + delta))
+        connection.executemany('INSERT INTO "table_1" VALUES (?, ?, ?)', rows)
+        connection.execute(f"COPY \"table_1\" TO '{path}' (FORMAT PARQUET)")
+    finally:
+        connection.close()
+
+    service = _service()
+    plan = _single(
+        {
+            "id": "step_1",
+            "type": "attribute",
+            "metric": "收入",
+            "time_column": "月份",
+            "granularity": "month",
+            "dimensions": ["区域"],
+            "top_k": 5,
+        }
+    )
+    service.validate(plan, sales_profile_dict())
+    rows = service.execute(service.compile(plan, sales_profile_dict()), sales_artifact(path))[
+        -1
+    ].rows
+    assert len(rows) == 6  # top 5 + 其他
+    members = {row["member"]: row for row in rows}
+    assert "其他" in members
+    assert members["其他"]["delta"] == pytest.approx(-10.0)
+    assert sum(row["delta"] for row in rows) == pytest.approx(60.0)
+    assert sum(abs(row["delta"]) for row in rows) == pytest.approx(260.0)
+    assert all(row["period_count"] == 2 for row in rows)
+
+
+def test_validator_rejects_time_filter_that_leaves_one_period() -> None:
+    """回归高 3：继承「上月」等时间筛选后只剩一个周期，禁止生成归因。"""
+    service = _service()
+    plan = _plan(
+        [
+            filter_step(step_id="step_1", column="月份", value="2026-04"),
+            {
+                "id": "step_2",
+                "type": "attribute",
+                "metric": "收入",
+                "time_column": "月份",
+                "granularity": "month",
+                "dimensions": ["区域"],
+                "top_k": 5,
+            },
+        ]
+    )
+    with pytest.raises(PlanValidationError) as excinfo:
+        service.validate(plan, sales_profile_dict())
+    codes = _codes(excinfo.value)
+    assert "INSUFFICIENT_PERIODS" in codes
+    assert "2 个周期" in excinfo.value.errors[0]["message"]
+
+
 def test_validator_rejects_insufficient_periods() -> None:
     profile = sales_profile_dict()
     for column in profile["tables"][0]["columns"]:

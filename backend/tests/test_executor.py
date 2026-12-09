@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date, timedelta
 from pathlib import Path
 
 import duckdb
@@ -53,7 +54,10 @@ def test_rows_and_columns_are_truncated(tmp_path: Path) -> None:
     assert len(result.rows) == 50
     assert len(result.columns) == 10
     assert result.truncated is True
-    assert result.row_count == 51  # 多取一行用于判定截断
+    # 展示行与真实行数分离：row_count/total_rows 是截断前的真实总数
+    assert result.row_count == 60
+    assert result.total_rows == 60
+    assert len(result.rows) == 50
 
 
 def test_values_are_normalized(tmp_path: Path) -> None:
@@ -122,6 +126,60 @@ def test_callbacks_fire_for_each_step(tmp_path: Path) -> None:
     )
     assert started == [(0, "s1"), (1, "s2")]
     assert done == ["s1", "s2"]
+
+
+def _series_parquet(path: Path, *, days: int = 60, last_value: float = 10_000.0) -> Path:
+    start = date(2026, 1, 1)
+    connection = duckdb.connect()
+    try:
+        connection.execute('CREATE TABLE "table_1" (period VARCHAR, value DOUBLE)')
+        rows = []
+        for index in range(days):
+            value = last_value if index == days - 1 else 2_000.0
+            rows.append(((start + timedelta(days=index)).isoformat(), value))
+        connection.executemany('INSERT INTO "table_1" VALUES (?, ?)', rows)
+        connection.execute(f"COPY \"table_1\" TO '{path}' (FORMAT PARQUET)")
+    finally:
+        connection.close()
+    return path
+
+
+def test_anomaly_series_is_not_truncated_beyond_display_limit(tmp_path: Path) -> None:
+    """>50 周期的异动序列必须完整返回：截断会丢掉真实最新周期。"""
+    parquet = _series_parquet(tmp_path / "daily.parquet")
+    service = ExecutionServiceImpl(Settings(database_url="sqlite:///:memory:", result_max_rows=50))
+    sql = 'SELECT period, value FROM "table_1" ORDER BY period'
+    result = service.execute(
+        [sql], _artifact(parquet, row_count=60), step_types=["anomaly_detect"]
+    )[0]
+    assert result.status == "succeeded"
+    assert len(result.rows) == 60  # 不被 50 行展示上限截断
+    assert result.truncated is False
+    assert result.row_count == 60
+    assert result.rows[-1]["value"] == 10_000.0
+
+
+def test_truncated_group_agg_reports_true_total_and_sql_aggregate(tmp_path: Path) -> None:
+    """截断只影响展示行：row_count 是真实组数，aggregates 是全量 SQL 合计。"""
+    parquet = tmp_path / "groups.parquet"
+    connection = duckdb.connect()
+    try:
+        connection.execute('CREATE TABLE "table_1" (grp VARCHAR, value DOUBLE)')
+        connection.executemany(
+            'INSERT INTO "table_1" VALUES (?, ?)',
+            [(f"组{index:03d}", 10.0) for index in range(144)],
+        )
+        connection.execute(f"COPY \"table_1\" TO '{parquet}' (FORMAT PARQUET)")
+    finally:
+        connection.close()
+    service = ExecutionServiceImpl(Settings(database_url="sqlite:///:memory:", result_max_rows=50))
+    sql = 'SELECT grp, value FROM "table_1" ORDER BY value DESC'
+    result = service.execute([sql], _artifact(parquet, row_count=144), step_types=["group_agg"])[0]
+    assert len(result.rows) == 50  # 展示行
+    assert result.row_count == 144  # 真实组数
+    assert result.total_rows == 144
+    assert result.truncated is True
+    assert result.aggregates["value"] == 1_440.0  # 全量合计，不是前 50 行之和
 
 
 def test_export_step_keeps_full_detail_beyond_display_limit(tmp_path: Path) -> None:

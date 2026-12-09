@@ -297,16 +297,18 @@ def _waterfall_spec(result: ExecutionStepResult) -> dict[str, Any]:
         return top / gross
 
     dimension = max(grouped, key=lambda name: (importance(grouped[name]), len(grouped[name])))
-    items = sorted(
+    all_items = sorted(
         grouped[dimension],
         key=lambda item: abs(_as_number(item.get("delta")) or 0.0),
         reverse=True,
-    )[:_MAX_WATERFALL_MEMBERS]
+    )
+    # 合计以编译器输出的 dimension_delta 为准（全量成员上的总变化）
+    total = _as_number(all_items[0].get("dimension_delta")) if all_items else None
+    if total is None:
+        total = sum(_as_number(item.get("delta")) or 0.0 for item in all_items)
+    items = _waterfall_items(all_items, total)
     members = [str(item.get("member") or "—") for item in items]
     deltas = [_as_number(item.get("delta")) or 0.0 for item in items]
-    total = _as_number(items[0].get("dimension_delta")) if items else None
-    if total is None:
-        total = sum(deltas)
 
     categories = [*members, "合计"]
     helper: list[float | str] = []
@@ -362,6 +364,34 @@ def _waterfall_spec(result: ExecutionStepResult) -> dict[str, Any]:
         ],
     }
     return {"type": "waterfall", "option": option}
+
+
+def _waterfall_items(items: list[dict[str, Any]], total: float) -> list[dict[str, Any]]:
+    """保证瀑布图柱子的累计值等于「合计」柱。
+
+    - 成员数超过展示上限时，尾部成员合并成「其他」，而不是静默丢弃；
+    - 传入结果本身不可加（旧数据/外部构造）时，用差额补一个「其他」桶，
+      让图内自洽（证据表的可加性由编译器保证）。
+    """
+    deltas = [_as_number(item.get("delta")) or 0.0 for item in items]
+    tolerance = 1e-6 * max(1, len(items)) + 1e-9
+    if len(items) <= _MAX_WATERFALL_MEMBERS and math.isclose(
+        sum(deltas), total, rel_tol=1e-9, abs_tol=tolerance
+    ):
+        return items
+    kept = [item for item in items if str(item.get("member") or "") != "其他"][
+        : _MAX_WATERFALL_MEMBERS - 1
+    ]
+    kept_delta = sum(_as_number(item.get("delta")) or 0.0 for item in kept)
+    remainder = total - kept_delta
+    dimension = str(items[0].get("dimension") or "") if items else ""
+    other = {
+        "dimension": dimension,
+        "member": "其他",
+        "delta": round(remainder, 6),
+        "contribution": None,
+    }
+    return [*kept, other]
 
 
 def _is_numeric_column(rows: list[dict[str, Any]], column: str) -> bool:

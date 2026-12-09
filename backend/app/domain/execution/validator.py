@@ -107,6 +107,10 @@ class PlanValidator:
         schema: list[str] = [column.name for column in table.columns]
         base_schema: list[str] = list(schema)  # 明细数据（筛选后、聚合前）的列
         aggregated = False
+        # 已应用的等值/枚举时间筛选：筛选后周期数（同列取最小上界）。
+        # 归因/异动需要至少 2 个周期才能构成对照；继承「上月」等时间筛选后
+        # 只剩 1 个周期时，上一周期为空，整期值会被误当成变化额。
+        filtered_periods: dict[str, int] = {}
         for step in plan.steps:
             if isinstance(step, ComparePeriodStep | AnomalyDetectStep | AttributeStep):
                 # 周期对比/异动/归因都基于明细数据，不复用上一个聚合步骤的输出
@@ -117,9 +121,16 @@ class PlanValidator:
                         step_id=step.id,
                     )
                 target_schema = base_schema
+                explicit_periods = isinstance(step, ComparePeriodStep | AttributeStep) and (
+                    step.current is not None or step.previous is not None
+                )
+                if not explicit_periods:
+                    self._validate_filtered_history(step, table, filtered_periods, errors)
             else:
                 target_schema = schema
             self._validate_step(step, table, target_schema, errors)
+            if isinstance(step, FilterStep):
+                self._track_filtered_periods(step.condition, table, filtered_periods)
             if isinstance(step, GroupAggStep | DrilldownStep):
                 aggregated = True
             schema = advance_schema(step, schema)
@@ -561,6 +572,48 @@ class PlanValidator:
                     step_id=step_id,
                     column=column.name,
                 )
+
+    def _validate_filtered_history(
+        self,
+        step: ComparePeriodStep | AnomalyDetectStep | AttributeStep,
+        table: TableInfo,
+        filtered_periods: dict[str, int],
+        errors: _ErrorCollector,
+    ) -> None:
+        """时间筛选后周期 <2：禁止生成「变化」结论（整期值不是变化额）。"""
+        column, _ = table.resolve_column(step.time_column)
+        if column is None:
+            return
+        periods = filtered_periods.get(column.name)
+        if periods is None or periods >= 2:
+            return
+        errors.add(
+            "INSUFFICIENT_PERIODS",
+            (
+                f"「{column.name}」已被筛选为 {periods} 个周期，无法构成时间对比；"
+                "请移除该时间筛选（归因需要至少 2 个周期），或改用截面分布分析"
+            ),
+            step_id=step.id,
+            column=column.name,
+        )
+
+    @staticmethod
+    def _track_filtered_periods(
+        condition: FilterCondition,
+        table: TableInfo,
+        filtered_periods: dict[str, int],
+    ) -> None:
+        column, _ = table.resolve_column(condition.column)
+        if column is None or not column.is_temporal:
+            return
+        if condition.op == "eq":
+            count = 1
+        elif condition.op == "in" and isinstance(condition.value, (list, tuple)):
+            count = len(condition.value)
+        else:  # between/gt/lt 无法确定精确周期数，不做误判
+            return
+        current = filtered_periods.get(column.name)
+        filtered_periods[column.name] = count if current is None else min(current, count)
 
     def _validate_condition(
         self,
