@@ -441,3 +441,78 @@ def test_single_period_file_degrades_to_cross_section_with_explicit_note(
         assert answer is not None
         assert "缺少历史周期" in answer.content
         assert "截面分布分析" in answer.content
+
+
+def test_anomaly_only_plan_describes_anomaly_not_compare(app, sales_dataset) -> None:
+    """异动结果含 change_rate 列，但结论必须是异动摘要而不是「当期（None）—。」。"""
+    orchestrator, user, session = _create_session(app, sales_dataset)
+    result = orchestrator.on_user_message(user, session["id"], "为什么收入下降了")
+    steps = [
+        {
+            "id": "step_1",
+            "type": "anomaly_detect",
+            "metric": "收入",
+            "time_column": "月份",
+            "granularity": "month",
+            "method": "ratio",
+            "aggregation": "sum",
+        }
+    ]
+    orchestrator.confirm_plan(user, session["id"], result["plan"]["id"], approved=True, steps=steps)
+    with app.state.session_factory() as db:
+        from app.models.entities import ChatMessage
+
+        answer = db.scalars(
+            select(ChatMessage)
+            .where(ChatMessage.session_id == session["id"], ChatMessage.role == "assistant")
+            .order_by(ChatMessage.created_at.desc())
+        ).first()
+        assert answer is not None
+        assert "当期（None）" not in answer.content
+        assert "最近周期" in answer.content
+        assert "异动" in answer.content
+
+
+def test_export_only_plan_reports_exported_rows_and_share_hides_detail(app, sales_dataset) -> None:
+    """S2 取数计划不能回答「结果为空」；分享回放/轨迹不得暴露取数原始明细。"""
+    orchestrator, user, session = _create_session(app, sales_dataset)
+    result = orchestrator.on_user_message(user, session["id"], "导出华东区域明细")
+    steps = [
+        {
+            "id": "step_1",
+            "type": "filter",
+            "condition": {"column": "区域", "op": "eq", "value": "华东"},
+        },
+        {
+            "id": "step_2",
+            "type": "export",
+            "columns": ["月份", "区域", "收入"],
+            "filters": [],
+            "limit": 1000,
+        },
+    ]
+    orchestrator.confirm_plan(user, session["id"], result["plan"]["id"], approved=True, steps=steps)
+    with app.state.session_factory() as db:
+        from app.models.entities import ChatMessage
+
+        answer = db.scalars(
+            select(ChatMessage)
+            .where(ChatMessage.session_id == session["id"], ChatMessage.role == "assistant")
+            .order_by(ChatMessage.created_at.desc())
+        ).first()
+        assert answer is not None
+        assert "已生成取数结果" in answer.content
+        assert "结果为空" not in answer.content
+
+    share = orchestrator.create_share(user, session["id"])
+    payload = orchestrator.share_payload(share["token"])
+    export_results = [
+        item for item in payload["replay"]["results"] if item["step_type"] == "export"
+    ]
+    assert export_results
+    assert all(item["rows"] == [] for item in export_results)
+    export_traces = [item for item in payload["trace"] if item["step_type"] == "export"]
+    assert export_traces
+    assert all(item["output_summary"]["rows"] == [] for item in export_traces)
+    # 计划与 SQL 仍可审计（只移除原始数据行，不移除轨迹元数据）
+    assert all(item["sql"] for item in export_traces)

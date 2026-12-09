@@ -418,7 +418,8 @@ class OrchestratorServiceImpl:
             artifact = self._dataset_artifact(dataset, share.dataset_version)
             session_id = chat.id
 
-        trace_items = self.trust.list_trace(session_id)
+        # 分享视图不得出现 S2 取数明细：轨迹里的 export 结果行在这里统一剥离。
+        trace_items = [_share_safe_trace_item(item) for item in self.trust.list_trace(session_id)]
         charts: list[dict[str, Any]] = []
         for item in trace_items:
             if item.get("step_type") not in _RESULT_STEP_TYPES:
@@ -468,7 +469,13 @@ class OrchestratorServiceImpl:
         result_payloads: list[dict[str, Any]] = []
         charts: list[dict[str, Any]] = []
         for result in results:
-            visible_rows = result.rows if result.step_type in _RESULT_STEP_TYPES else []
+            # export 是 S2 取数（最多 5 万行明细），回放视图只给轨迹不给原始数据行，
+            # 否则任何拿到分享链接的人都能下载整表明细。
+            visible_rows = (
+                result.rows
+                if result.step_type in _RESULT_STEP_TYPES and result.step_type != "export"
+                else []
+            )
             result_payloads.append(
                 {
                     "step_id": result.step_id,
@@ -1349,6 +1356,20 @@ class OrchestratorServiceImpl:
                 logger.warning("LLM 结论合成失败，使用规则摘要：%s", _brief(exc))
                 self._mark_llm_failure(exc)
                 notes.append("LLM 回答合成失败，已使用规则摘要")
+        if not usable:
+            # S2 取数计划只有 export 步骤：结果行被排除在对话上下文之外，
+            # 但不能因此回答「结果为空」——取数本身已成功，明细走导出接口。
+            export_results = [
+                result
+                for result in results
+                if result.status == "succeeded" and result.step_type == "export"
+            ]
+            if export_results:
+                total_rows = sum(int(result.row_count or 0) for result in export_results)
+                return (
+                    f"已生成取数结果（{total_rows} 行），完整明细请通过导出下载；"
+                    "原始数据行不会出现在对话中。"
+                )
         return self._template_answer(question, plan, usable)
 
     def _build_insights(
@@ -1407,10 +1428,12 @@ class OrchestratorServiceImpl:
         rows = final.rows
         if final.step_type == "attribute" or ("dimension" in columns and "contribution" in columns):
             return _describe_attribute(columns, rows)
-        if final.step_type == "compare_period" or "change_rate" in columns:
-            return _describe_compare(columns, rows)
+        # anomaly_detect 的结果同时含 change_rate 列，必须先按异动结果描述，
+        # 否则会被误当成 compare_period 输出「当期（None）—。」
         if final.step_type == "anomaly_detect" or "is_anomaly" in columns:
             return _describe_anomaly(columns, rows)
+        if final.step_type == "compare_period" or "change_rate" in columns:
+            return _describe_compare(columns, rows)
         return _describe_table(question, columns, rows, plan)
 
     # ==================================================================
@@ -1864,6 +1887,19 @@ def _export_filename(title: str, extension: str) -> str:
     slug = (slug or "dataagent")[:40]
     stamp = _now().strftime("%Y%m%d-%H%M%S")
     return f"dataagent-{slug}-{stamp}.{extension}"
+
+
+def _share_safe_trace_item(item: dict[str, Any]) -> dict[str, Any]:
+    """分享视图的轨迹条目：export（S2 取数）结果行一律剥离，只保留元数据。"""
+    if str(item.get("step_type") or "") != "export":
+        return item
+    summary = dict(item.get("output_summary") or {})
+    if not summary.get("rows"):
+        return item
+    return {
+        **item,
+        "output_summary": {**summary, "rows": [], "truncated": True},
+    }
 
 
 def _result_from_trace(item: dict[str, Any]) -> ExecutionStepResult:
