@@ -1,0 +1,15 @@
+.git
+.github
+backend/.venv
+backend/var
+backend/static
+backend/tests
+backend/.pytest_cache
+backend/.ruff_cache
+backend/**/__pycache__
+frontend/node_modules
+frontend/dist
+.claude
+.multica
+CLAUDE.md
+**/.DS_Store

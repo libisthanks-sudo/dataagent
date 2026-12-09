@@ -1,0 +1,184 @@
+"""Ingestion 领域服务集成测试。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from app.domain.ingestion import IngestionServiceImpl
+from app.domain.interfaces import DatasetSource
+from app.domain.semantics import SemanticsServiceImpl
+from app.errors import ParseError, UnsupportedMediaTypeError
+from app.storage.local import LocalStorage
+from tests.conftest import build_settings
+from tests.helpers import (
+    write_csv,
+    write_dirty_workbook,
+    write_multi_sheet_workbook,
+    write_numeric_dates_workbook,
+    write_sales_workbook,
+)
+
+
+def _pipeline(tmp_path: Path, **overrides):
+    settings = build_settings(tmp_path, **overrides)
+    storage = LocalStorage(settings.storage_dir)
+    semantics = SemanticsServiceImpl(settings)
+    return storage, IngestionServiceImpl(storage, semantics, settings), settings
+
+
+def _ingest(storage, ingestion, path: Path, file_type: str):
+    stored = storage.save_upload(
+        path.open("rb"), suffix=f".{file_type}", max_bytes=50 * 1024 * 1024
+    )
+    return ingestion.build_dataset(
+        DatasetSource(
+            owner_id="u1",
+            name=path.stem,
+            original_filename=path.name,
+            file_type=file_type,
+            upload_path=stored.path,
+        )
+    )
+
+
+@pytest.mark.parametrize("mode", ["openpyxl", "calamine"])
+def test_ingest_sales_workbook(mode: str, tmp_path: Path) -> None:
+    storage, ingestion, settings = _pipeline(tmp_path, xlsx_parser=mode)
+    path = write_sales_workbook(tmp_path / "sales.xlsx")
+
+    result = _ingest(storage, ingestion, path, "xlsx")
+
+    assert len(result.dataset.tables) == 1
+    table = result.dataset.tables[0]
+    assert table.name == "销售明细"
+    assert table.row_count == 8
+    assert [column["name"] for column in table.columns][:3] == ["月份", "区域", "渠道"]
+    assert table.parquet_path.exists() and table.parquet_path.stat().st_size > 0
+    assert result.parse_report["parser"] == mode
+    assert result.parse_report["total_rows"] == 8
+    assert len(result.profiles) == 1
+    # 原始文件已归位到数据集目录，上传暂存区清空
+    dataset_dir = settings.storage_dir / "datasets" / result.dataset.dataset_id
+    assert (dataset_dir / "original.xlsx").exists()
+    assert list((settings.storage_dir / "uploads").iterdir()) == []
+
+
+def test_ingest_multi_sheet_skips_empty(tmp_path: Path) -> None:
+    storage, ingestion, _ = _pipeline(tmp_path)
+    path = write_multi_sheet_workbook(tmp_path / "multi.xlsx")
+    result = _ingest(storage, ingestion, path, "xlsx")
+
+    assert [table.name for table in result.dataset.tables] == ["销售明细", "日期数据"]
+    empty_report = [item for item in result.parse_report["tables"] if item["name"] == "空表"]
+    assert empty_report and empty_report[0]["skipped"] is True
+    assert any("无数据行" in warning for warning in result.parse_report["warnings"])
+
+
+def test_ingest_title_row(tmp_path: Path) -> None:
+    storage, ingestion, _ = _pipeline(tmp_path)
+    path = write_sales_workbook(tmp_path / "title.xlsx", title_row=True)
+    result = _ingest(storage, ingestion, path, "xlsx")
+    assert any("标题" in warning for warning in result.parse_report["warnings"])
+    assert result.dataset.tables[0].row_count == 8
+    assert result.dataset.tables[0].columns[0]["name"] == "月份"
+
+
+def test_ingest_csv(tmp_path: Path) -> None:
+    storage, ingestion, _ = _pipeline(tmp_path)
+    path = write_csv(tmp_path / "sales.csv")
+    result = _ingest(storage, ingestion, path, "csv")
+    table = result.dataset.tables[0]
+    assert table.row_count == 3
+    assert [column["name"] for column in table.columns] == [
+        "月份",
+        "区域",
+        "渠道",
+        "收入",
+        "订单数",
+    ]
+    assert result.parse_report["parser"] == "duckdb-csv"
+    assert result.parse_report["encoding"] == "utf-8"
+    assert table.parquet_path.exists()
+
+
+def test_ingest_gbk_csv(tmp_path: Path) -> None:
+    storage, ingestion, _ = _pipeline(tmp_path)
+    path = write_csv(tmp_path / "sales_gbk.csv", encoding="gb18030")
+    result = _ingest(storage, ingestion, path, "csv")
+    assert result.parse_report["encoding"] == "gb18030"
+    assert result.dataset.tables[0].columns[1]["name"] == "区域"
+
+
+def test_numeric_date_column_detected(tmp_path: Path) -> None:
+    storage, ingestion, _ = _pipeline(tmp_path)
+    path = write_numeric_dates_workbook(tmp_path / "dates.xlsx")
+    result = _ingest(storage, ingestion, path, "xlsx")
+    column = result.dataset.tables[0].columns[0]
+    assert column["name"] == "日期"
+    assert column["temporal_format"] == "YYYYMMDD"
+
+
+def test_dirty_column_above_threshold_fails(tmp_path: Path) -> None:
+    storage, ingestion, settings = _pipeline(tmp_path, infer_sample_rows=3)
+    path = write_dirty_workbook(tmp_path / "dirty.xlsx", bad_after=3)
+    with pytest.raises(ParseError) as exc_info:
+        _ingest(storage, ingestion, path, "xlsx")
+    assert exc_info.value.details["column"] == "收入"
+    # 失败后不残留上传文件与数据集目录
+    assert list((settings.storage_dir / "uploads").iterdir()) == []
+    datasets_dir = settings.storage_dir / "datasets"
+    assert not datasets_dir.exists() or list(datasets_dir.iterdir()) == []
+
+
+def test_dirty_column_below_threshold_warns(tmp_path: Path) -> None:
+    storage, ingestion, _ = _pipeline(tmp_path, infer_sample_rows=3)
+    path = write_dirty_workbook(tmp_path / "slightly_dirty.xlsx", bad_after=1)
+    result = _ingest(storage, ingestion, path, "xlsx")
+    assert result.dataset.tables[0].row_count == 10
+    assert any("已置空" in warning for warning in result.parse_report["warnings"])
+
+
+def test_rejects_non_zip_xlsx(tmp_path: Path) -> None:
+    storage, ingestion, settings = _pipeline(tmp_path)
+    path = tmp_path / "fake.xlsx"
+    path.write_bytes(b"not a zip at all")
+    stored = storage.save_upload(path.open("rb"), suffix=".xlsx", max_bytes=1024)
+    with pytest.raises(UnsupportedMediaTypeError):
+        ingestion.build_dataset(
+            DatasetSource(
+                owner_id="u1",
+                name="fake",
+                original_filename="fake.xlsx",
+                file_type="xlsx",
+                upload_path=stored.path,
+            )
+        )
+    assert list((settings.storage_dir / "uploads").iterdir()) == []
+
+
+def test_header_only_workbook_rejected(tmp_path: Path) -> None:
+    from openpyxl import Workbook
+
+    storage, ingestion, _ = _pipeline(tmp_path)
+    path = tmp_path / "empty.xlsx"
+    workbook = Workbook()
+    workbook.active.append(["月份", "收入"])
+    workbook.save(path)
+    with pytest.raises(ParseError, match="没有可解析的数据行"):
+        _ingest(storage, ingestion, path, "xlsx")
+
+
+def test_parse_file_summary(tmp_path: Path) -> None:
+    _storage, ingestion, _ = _pipeline(tmp_path)
+    xlsx_path = write_sales_workbook(tmp_path / "summary.xlsx")
+    infos = ingestion.parse_file(xlsx_path)
+    assert infos[0].name == "销售明细"
+    assert infos[0].row_count == 8
+    assert infos[0].column_count == 8
+
+    csv_path = write_csv(tmp_path / "summary.csv")
+    csv_infos = ingestion.parse_file(csv_path)
+    assert csv_infos[0].row_count == 3
+    assert csv_infos[0].column_count == 5

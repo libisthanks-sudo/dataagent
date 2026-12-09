@@ -1,0 +1,171 @@
+"""SQLAlchemy ORM 实体（对应架构文档 2.11 核心数据实体）。"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime
+from typing import Any
+
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.db import Base
+
+
+def new_id() -> str:
+    return str(uuid.uuid4())
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    email: Mapped[str] = mapped_column(String(320), unique=True, index=True)
+    display_name: Mapped[str] = mapped_column(String(128))
+    password_hash: Mapped[str] = mapped_column(String(255))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+    datasets: Mapped[list[Dataset]] = relationship(back_populates="owner")
+
+
+class AuthSession(Base):
+    """登录会话（Cookie 中只存随机 token，库中存 SHA-256 摘要）。"""
+
+    __tablename__ = "auth_sessions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+    user: Mapped[User] = relationship()
+
+
+class Dataset(Base):
+    __tablename__ = "datasets"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    owner_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(200))
+    original_filename: Mapped[str] = mapped_column(String(255))
+    file_type: Mapped[str] = mapped_column(String(10))  # xlsx / csv
+    size_bytes: Mapped[int] = mapped_column(BigInteger)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    status: Mapped[str] = mapped_column(String(20), default="processing")  # processing/ready/failed
+    storage_dir: Mapped[str] = mapped_column(String(500))
+    snapshot_dir: Mapped[str] = mapped_column(String(500))
+    row_count: Mapped[int] = mapped_column(BigInteger, default=0)
+    table_count: Mapped[int] = mapped_column(Integer, default=0)
+    parse_report: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+    owner: Mapped[User] = relationship(back_populates="datasets")
+    tables: Mapped[list[DatasetTable]] = relationship(
+        back_populates="dataset", cascade="all, delete-orphan", order_by="DatasetTable.position"
+    )
+    profiles: Mapped[list[ColumnProfile]] = relationship(
+        back_populates="dataset", cascade="all, delete-orphan"
+    )
+
+
+class DatasetTable(Base):
+    """数据集中的一个表（Excel 的每个 Sheet 一张表；CSV 仅一张）。"""
+
+    __tablename__ = "dataset_tables"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    dataset_id: Mapped[str] = mapped_column(
+        ForeignKey("datasets.id", ondelete="CASCADE"), index=True
+    )
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    name: Mapped[str] = mapped_column(String(255))  # 展示名（Sheet 名 / 文件名）
+    internal_name: Mapped[str] = mapped_column(String(64))  # DuckDB 内部表名
+    row_count: Mapped[int] = mapped_column(BigInteger, default=0)
+    column_count: Mapped[int] = mapped_column(Integer, default=0)
+    parquet_path: Mapped[str] = mapped_column(String(500))
+    columns: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+    # 画像采样元信息：strategy / total_rows / sampled_rows / confidence
+    profile_sample: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+
+    dataset: Mapped[Dataset] = relationship(back_populates="tables")
+    profiles: Mapped[list[ColumnProfile]] = relationship(
+        back_populates="table", cascade="all, delete-orphan"
+    )
+
+    __table_args__ = (UniqueConstraint("dataset_id", "internal_name", name="uq_dataset_table"),)
+
+
+class ColumnProfile(Base):
+    """列画像（JSON 存储，字段定义见 docs/api.md）。"""
+
+    __tablename__ = "column_profiles"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    dataset_id: Mapped[str] = mapped_column(
+        ForeignKey("datasets.id", ondelete="CASCADE"), index=True
+    )
+    table_id: Mapped[str] = mapped_column(
+        ForeignKey("dataset_tables.id", ondelete="CASCADE"), index=True
+    )
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    column_name: Mapped[str] = mapped_column(String(255))
+    semantic_type: Mapped[str] = mapped_column(String(20), index=True)
+    dtype: Mapped[str] = mapped_column(String(20))
+    confidence: Mapped[float] = mapped_column(Float, default=1.0)
+    profile: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+
+    dataset: Mapped[Dataset] = relationship(back_populates="profiles")
+    table: Mapped[DatasetTable] = relationship(back_populates="profiles")
+
+    __table_args__ = (Index("ix_profiles_table_position", "table_id", "position"),)
+
+
+class AuditLog(Base):
+    """append-only 审计日志（P0 起记录关键写操作，P3 补全覆盖）。"""
+
+    __tablename__ = "audit_logs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    user_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    action: Mapped[str] = mapped_column(String(64), index=True)
+    resource_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    resource_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    summary: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class Job(Base):
+    """异步任务状态机（P0 建表预留，P1 起使用）。"""
+
+    __tablename__ = "jobs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    dataset_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    session_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    kind: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(20), default="pending")
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )

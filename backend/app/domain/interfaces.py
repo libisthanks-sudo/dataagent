@@ -1,0 +1,377 @@
+"""模块间接口锚点（架构文档 2.11）。
+
+约束：各领域模块不得互相 import 实现，只依赖本文件中的接口与数据结构。
+依赖方向：``api → orchestrator → {semantics, execution, insight, trust,
+presentation, platform}``，``ingestion → semantics``（解析后触发画像）。
+
+本文件只依赖标准库与共享异常，不依赖任何具体实现。
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterable, Iterable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, BinaryIO, Literal, Protocol
+
+from app.errors import AccessDeniedError
+
+# ---------------------------------------------------------------------------
+# 通用枚举 / 基础类型
+# ---------------------------------------------------------------------------
+
+SemanticType = Literal["temporal", "categorical", "numeric", "metric", "text", "id"]
+DType = Literal["int", "float", "string", "datetime", "bool"]
+MetricKind = Literal["summable", "avg", "ratio"]
+AccessMode = Literal["read", "write", "export", "share"]
+DatasetStatus = Literal["processing", "ready", "failed"]
+
+
+@dataclass(frozen=True, slots=True)
+class UserIdentity:
+    """认证后的用户身份（不含凭据）。"""
+
+    id: str
+    email: str
+    display_name: str
+
+
+@dataclass(frozen=True, slots=True)
+class ColumnRef:
+    """自然语言 → 列的解析结果。"""
+
+    table: str
+    column: str
+    confidence: float
+    matched_by: Literal["name", "synonym", "normalized", "fuzzy"]
+
+
+@dataclass(frozen=True, slots=True)
+class DatasetSource:
+    """解析阶段的输入描述。"""
+
+    owner_id: str
+    name: str
+    original_filename: str
+    file_type: str  # xlsx / csv
+    upload_path: Path
+
+
+@dataclass(slots=True)
+class TableArtifact:
+    """一张已落盘的表（Parquet 快照）。"""
+
+    position: int
+    name: str  # 展示名（Sheet 名）
+    internal_name: str  # DuckDB 表名 / parquet 文件名
+    parquet_path: Path
+    row_count: int
+    columns: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class ParsedTableInfo:
+    """``parse_file`` 的摘要输出。"""
+
+    name: str
+    row_count: int
+    column_count: int
+    skipped_rows: int = 0
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class DatasetArtifact:
+    """Ingestion 产出的数据集工件（供 Semantics 画像）。"""
+
+    dataset_id: str
+    version: int
+    tables: list[TableArtifact]
+
+
+@dataclass(slots=True)
+class IngestionResult:
+    """``build_dataset`` 的完整结果（解析 + 落盘 + 画像）。"""
+
+    dataset: DatasetArtifact
+    parsed_tables: list[ParsedTableInfo]
+    parse_report: dict[str, Any]
+    profiles: list[TableProfileData] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class ColumnProfileData:
+    """单列画像结果（持久化到 column_profiles）。"""
+
+    table_name: str
+    position: int
+    column_name: str
+    semantic_type: SemanticType
+    dtype: DType
+    confidence: float
+    profile: dict[str, Any]
+
+
+@dataclass(slots=True)
+class TableProfileData:
+    """单表画像（含采样元信息）。"""
+
+    table_name: str
+    row_count: int
+    sample: dict[str, Any]
+    columns: list[ColumnProfileData]
+
+
+@dataclass(slots=True)
+class ExecutionStepResult:
+    """执行器单步结果（结果必然已截断，原始数据行不进入上下文）。"""
+
+    step_id: str
+    sql: str
+    rows: list[dict[str, Any]]
+    row_count: int
+    truncated: bool
+    duration_ms: int
+
+
+# ---------------------------------------------------------------------------
+# Storage 文件存储
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class StoredFile:
+    path: Path
+    relative_path: str
+    size_bytes: int
+
+
+class StorageService(Protocol):
+    """文件存储抽象（本地磁盘实现；演进可换对象存储）。"""
+
+    def save_upload(self, source: BinaryIO, *, suffix: str, max_bytes: int) -> StoredFile: ...
+
+    def dataset_dir(self, dataset_id: str) -> Path: ...
+
+    def parquet_path(self, dataset_id: str, table_key: str) -> Path: ...
+
+    def relative(self, path: Path) -> str: ...
+
+    def delete_dataset(self, dataset_id: str) -> None: ...
+
+    def delete_file(self, path: Path) -> None: ...
+
+
+# ---------------------------------------------------------------------------
+# Ingestion 接入
+# ---------------------------------------------------------------------------
+
+
+class IngestionService(Protocol):
+    """文件上传校验 → 解析 → DuckDB 建表 → Parquet 快照 → 触发列画像。"""
+
+    def parse_file(self, path: Path) -> list[ParsedTableInfo]: ...
+
+    def build_dataset(self, source: DatasetSource) -> IngestionResult: ...
+
+
+# ---------------------------------------------------------------------------
+# Semantics 语义
+# ---------------------------------------------------------------------------
+
+
+class SemanticsService(Protocol):
+    """列画像、同义词、自然语言 → 列解析。"""
+
+    def profile(self, artifact: DatasetArtifact) -> list[TableProfileData]: ...
+
+    def resolve_column(
+        self, phrase: str, profiles: Iterable[Mapping[str, Any]]
+    ) -> ColumnRef | None: ...
+
+
+# ---------------------------------------------------------------------------
+# Execution 执行（P1 实现，P0 仅保留接口）
+# ---------------------------------------------------------------------------
+
+
+class ExecutionService(Protocol):
+    def validate(self, plan: Mapping[str, Any], profile: Mapping[str, Any]) -> None: ...
+
+    def compile(self, plan: Mapping[str, Any], profile: Mapping[str, Any]) -> list[str]: ...
+
+    def execute(self, sqls: list[str], dataset: DatasetArtifact) -> list[ExecutionStepResult]: ...
+
+
+# ---------------------------------------------------------------------------
+# Orchestrator 编排（P1 实现）
+# ---------------------------------------------------------------------------
+
+
+class OrchestratorService(Protocol):
+    def on_user_message(self, session_id: str, text: str) -> AsyncIterable[dict[str, Any]]: ...
+
+    def confirm_plan(self, session_id: str, plan_id: str, approved: bool) -> None: ...
+
+
+# ---------------------------------------------------------------------------
+# Insight 洞察（P2 实现）
+# ---------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class AttributionResult:
+    metric: str
+    period: str
+    total_delta: float
+    contributors: list[dict[str, Any]]
+    dimension_ranking: list[dict[str, Any]]
+    notes: list[str] = field(default_factory=list)
+
+
+class InsightService(Protocol):
+    def detect(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
+
+    def attribute(self, *args: Any, **kwargs: Any) -> AttributionResult: ...
+
+    def suggest_drilldown(self, *args: Any, **kwargs: Any) -> list[str]: ...
+
+
+# ---------------------------------------------------------------------------
+# Trust 可信（P1 实现）
+# ---------------------------------------------------------------------------
+
+
+class TrustService(Protocol):
+    def record_trace(self, step_result: ExecutionStepResult) -> None: ...
+
+    def replay(self, session_id: str, step_ids: list[str]) -> list[ExecutionStepResult]: ...
+
+    def preview_policy(self, session_id: str, plan: Mapping[str, Any]) -> bool: ...
+
+
+# ---------------------------------------------------------------------------
+# Presentation 呈现（P2 实现）
+# ---------------------------------------------------------------------------
+
+
+class PresentationService(Protocol):
+    def to_chart_spec(self, step_result: ExecutionStepResult) -> dict[str, Any]: ...
+
+    def export_xlsx(self, step_result: ExecutionStepResult, target: Path) -> Path: ...
+
+
+# ---------------------------------------------------------------------------
+# Platform 平台支撑
+# ---------------------------------------------------------------------------
+
+
+class AuthProvider(Protocol):
+    """认证抽象；MVP 为本地账号（bcrypt + 会话 Cookie），预留 SSO/OIDC。"""
+
+    def hash_password(self, password: str) -> str: ...
+
+    def verify_password(self, password: str, password_hash: str) -> bool: ...
+
+    def create_user(self, email: str, display_name: str, password: str) -> UserIdentity: ...
+
+    def authenticate(self, email: str, password: str) -> UserIdentity | None: ...
+
+    def start_session(self, user_id: str) -> tuple[str, int]:
+        """返回 (明文 token, 有效期秒数)。"""
+        ...
+
+    def resolve_session(self, token: str) -> UserIdentity | None: ...
+
+    def revoke_session(self, token: str) -> None: ...
+
+
+class PlatformService(Protocol):
+    """ACL / 审计 / 缓存。``check_access`` 是文件级授权的唯一强制点。"""
+
+    def check_access(
+        self, user: UserIdentity, *, owner_id: str, dataset_id: str, mode: AccessMode = "read"
+    ) -> None:
+        """无权限时抛 ``AccessDeniedError``。"""
+        ...
+
+    def audit(
+        self,
+        *,
+        user_id: str | None,
+        action: str,
+        resource_type: str | None = None,
+        resource_id: str | None = None,
+        summary: Mapping[str, Any] | None = None,
+    ) -> None: ...
+
+    def cache_get(self, key: str) -> Any | None: ...
+
+    def cache_set(self, key: str, value: Any, *, ttl_seconds: int | None = None) -> None: ...
+
+
+# ---------------------------------------------------------------------------
+# LLM Provider 抽象（P1 实现）
+# ---------------------------------------------------------------------------
+
+
+class LLMProvider(Protocol):
+    """统一聊天 / 结构化输出 / 流式接口，业务代码不直接依赖供应商 SDK。"""
+
+    def complete(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        json_schema: Mapping[str, Any] | None = None,
+        budget: Mapping[str, int] | None = None,
+    ) -> dict[str, Any]: ...
+
+    def stream(self, messages: list[dict[str, str]]) -> AsyncIterable[str]: ...
+
+
+# ---------------------------------------------------------------------------
+# DataConnector 数据源连接器（演进预留，不实现）
+# ---------------------------------------------------------------------------
+
+
+class DataConnector(Protocol):
+    """为接入数据库/数仓预留；文件连接器是第一个实现。"""
+
+    def list_tables(self) -> list[str]: ...
+
+    def schema(self, table: str) -> list[dict[str, Any]]: ...
+
+    def query(self, sql: str, params: Mapping[str, Any] | None = None) -> list[dict[str, Any]]: ...
+
+
+__all__ = [
+    "AccessDeniedError",
+    "AccessMode",
+    "AttributionResult",
+    "AuthProvider",
+    "ColumnProfileData",
+    "ColumnRef",
+    "DType",
+    "DataConnector",
+    "DatasetArtifact",
+    "DatasetSource",
+    "DatasetStatus",
+    "ExecutionService",
+    "ExecutionStepResult",
+    "IngestionResult",
+    "IngestionService",
+    "InsightService",
+    "LLMProvider",
+    "MetricKind",
+    "ParsedTableInfo",
+    "PlatformService",
+    "PresentationService",
+    "SemanticType",
+    "SemanticsService",
+    "StorageService",
+    "StoredFile",
+    "TableArtifact",
+    "TableProfileData",
+    "TrustService",
+    "UserIdentity",
+]

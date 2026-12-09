@@ -1,0 +1,86 @@
+"""测试夹具。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.config import Settings
+from app.domain.ingestion import IngestionServiceImpl
+from app.domain.semantics import SemanticsServiceImpl
+from app.main import create_app
+from app.storage.local import LocalStorage
+
+
+def build_settings(tmp_path: Path, **overrides: Any) -> Settings:
+    defaults: dict[str, Any] = {
+        "database_url": f"sqlite:///{tmp_path}/test.db",
+        "storage_dir": tmp_path / "storage",
+        "frontend_dist": None,
+        "auto_create_tables": True,
+        "env": "test",
+        "bcrypt_rounds": 4,
+        "xlsx_parser": "openpyxl",
+    }
+    defaults.update(overrides)
+    return Settings(**defaults)
+
+
+@pytest.fixture
+def settings(tmp_path: Path) -> Settings:
+    return build_settings(tmp_path)
+
+
+@pytest.fixture
+def app(settings: Settings):
+    return create_app(settings)
+
+
+@pytest.fixture
+def client(app) -> TestClient:
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+@pytest.fixture
+def owner(app):
+    return app.state.auth.create_user("owner@example.com", "Owner", "password123")
+
+
+@pytest.fixture
+def other_user(app):
+    return app.state.auth.create_user("other@example.com", "Other", "password123")
+
+
+@pytest.fixture
+def auth_client(app, owner) -> TestClient:
+    with TestClient(app) as test_client:
+        response = test_client.post(
+            "/api/auth/login",
+            json={"email": "owner@example.com", "password": "password123"},
+        )
+        assert response.status_code == 200, response.text
+        yield test_client
+
+
+@pytest.fixture
+def other_client(app, other_user) -> TestClient:
+    with TestClient(app) as test_client:
+        response = test_client.post(
+            "/api/auth/login",
+            json={"email": "other@example.com", "password": "password123"},
+        )
+        assert response.status_code == 200, response.text
+        yield test_client
+
+
+@pytest.fixture
+def pipeline(settings: Settings):
+    """（storage, ingestion, semantics）三元组，用于领域层集成测试。"""
+    storage = LocalStorage(settings.storage_dir)
+    semantics = SemanticsServiceImpl(settings)
+    ingestion = IngestionServiceImpl(storage, semantics, settings)
+    return storage, ingestion, semantics

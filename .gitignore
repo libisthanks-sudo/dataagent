@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+
+# 运行数据（数据库 / 上传文件 / Parquet 快照）
+backend/var/
+backend/static/
+var/
+*.db
+*.db-wal
+*.db-shm
+
+# 前端
+frontend/node_modules/
+frontend/dist/
+
+# 环境变量
+.env
+.env.local
+
+# 平台运行元数据（非仓库内容）
+.claude/
+.multica/
+CLAUDE.md
+
+# OS
+.DS_Store
