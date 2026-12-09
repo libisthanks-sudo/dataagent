@@ -90,9 +90,12 @@ class Settings(BaseSettings):
     llm_temperature: float = 0.1
     llm_plan_repair_attempts: int = 1  # 校验失败反馈 LLM 做一次修订（架构文档 2.3）
     llm_answer_stream_chunk: int = 48  # 本地降级回答的伪流式分片长度
-    # LLM 熔断：连续失败达到阈值即切换引导式模板，冷却后再探测恢复（P3 完整加固）
+    # LLM 加固（架构文档 2.9）：瞬时故障重试 1 次；连续失败熔断后切换引导式模板，
+    # 冷却期结束由后台探测线程定时探测，成功后自动切回对话模式（P3）
+    llm_retry_attempts: int = 1
     llm_circuit_failures: int = 2
     llm_circuit_cooldown_seconds: int = 60
+    llm_probe_interval_seconds: float = 30.0
 
     # ---- CORS（本地前后端分离开发） ----
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])

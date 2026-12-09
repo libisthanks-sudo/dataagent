@@ -171,18 +171,37 @@ class ContextBuilder:
             messages.append({"role": role, "content": truncate_to_tokens(content, 600)})
         return messages
 
-    def _fit_budget(self, messages: list[dict[str, str]]) -> list[dict[str, str]]:
+    def fit_input_budget(
+        self, messages: list[dict[str, str]], budget: int | None = None
+    ) -> list[dict[str, str]]:
+        """公开的硬预算入口：调用 LLM 前再兜底一次，保证输入 token 不超预算。"""
+        return self._fit_budget(messages, budget)
+
+    def estimated_tokens(self, messages: list[dict[str, str]]) -> int:
+        """估算一组消息的输入 token（用于成本计量与预算断言）。"""
+        return sum(estimate_tokens(message.get("content") or "") for message in messages)
+
+    def _fit_budget(
+        self, messages: list[dict[str, str]], budget: int | None = None
+    ) -> list[dict[str, str]]:
         """超出输入预算时从最老的历史轮次开始丢弃，系统提示与当前问题永不丢。"""
-        budget = self.settings.llm_input_token_budget
+        budget = budget or self.settings.llm_input_token_budget
         total = sum(estimate_tokens(message["content"]) for message in messages)
         while total > budget and len(messages) > 2:
             dropped = messages.pop(1)
             total -= estimate_tokens(dropped["content"])
         if total > budget:
-            # 最后一层：压缩当前问题消息（画像可再砍）
+            # 最后一层：压缩当前问题消息（画像可再砍）。
+            # 逐次收紧：估算按消息独立取整，拼接后可能比预算多出 1-2 token。
             last = messages[-1]
-            allowed = max(256, budget - estimate_tokens(messages[0]["content"]))
+            system_tokens = estimate_tokens(messages[0]["content"])
+            allowed = max(64, budget - system_tokens)
             last["content"] = truncate_to_tokens(last["content"], allowed)
+            total = sum(estimate_tokens(message["content"]) for message in messages)
+            while total > budget and allowed > 64:
+                allowed = max(64, allowed - (total - budget) - 1)
+                last["content"] = truncate_to_tokens(last["content"], allowed)
+                total = sum(estimate_tokens(message["content"]) for message in messages)
         return messages
 
 
