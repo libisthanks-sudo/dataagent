@@ -99,18 +99,26 @@ class DuckDBExecutor:
         timer = threading.Timer(self.settings.step_timeout_seconds, connection.interrupt)
         timer.daemon = True
         timer.start()
+        # export 步骤是 S2 取数：允许取到 export_max_rows（默认 5 万）与 30 列；
+        # 其余步骤仍按「≤50 行 × ≤10 列」规整，原始数据行不进入上下文。
+        row_limit = (
+            self.settings.export_max_rows
+            if step_type == "export"
+            else self.settings.result_max_rows
+        )
+        column_limit = 30 if step_type == "export" else self.settings.result_max_columns
         try:
             cursor = connection.execute(
-                f"SELECT * FROM (\n{sql}\n) AS __result LIMIT {self.settings.result_max_rows + 1}"
+                f"SELECT * FROM (\n{sql}\n) AS __result LIMIT {row_limit + 1}"
             )
             description = cursor.description or []
             columns = [str(item[0]) for item in description]
             rows = cursor.fetchall()
-            truncated = len(rows) > self.settings.result_max_rows
-            kept_columns = columns[: self.settings.result_max_columns]
+            truncated = len(rows) > row_limit
+            kept_columns = columns[:column_limit]
             if len(columns) > len(kept_columns):
                 truncated = True
-            kept_rows = rows[: self.settings.result_max_rows]
+            kept_rows = rows[:row_limit]
             decimals = self.settings.result_float_decimals
             records = [
                 {

@@ -122,3 +122,25 @@ def test_callbacks_fire_for_each_step(tmp_path: Path) -> None:
     )
     assert started == [(0, "s1"), (1, "s2")]
     assert done == ["s1", "s2"]
+
+
+def test_export_step_keeps_full_detail_beyond_display_limit(tmp_path: Path) -> None:
+    parquet = _wide_parquet(tmp_path / "wide.parquet", rows=120, columns=12)
+    settings = Settings(
+        database_url="sqlite:///:memory:",
+        result_max_rows=50,
+        result_max_columns=10,
+        export_max_rows=100,
+    )
+    service = ExecutionServiceImpl(settings)
+    sql = 'SELECT * FROM "table_1" LIMIT 100'
+
+    export = service.execute([sql], _artifact(parquet, row_count=120), step_types=["export"])[0]
+    assert len(export.rows) == 100  # S2 取数不受展示层 50 行限制
+    assert len(export.columns) == 13  # 也不受 10 列限制
+    assert export.truncated is False
+
+    display = service.execute([sql], _artifact(parquet, row_count=120), step_types=["group_agg"])[0]
+    assert len(display.rows) == 50
+    assert len(display.columns) == 10
+    assert display.truncated is True

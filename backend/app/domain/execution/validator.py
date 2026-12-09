@@ -221,7 +221,13 @@ class PlanValidator:
     ) -> None:
         self._validate_metric_column(step.metric, step.aggregation, step.id, table, schema, errors)
         self._validate_time_column(
-            step.time_column, step.granularity, step.id, table, schema, errors
+            step.time_column,
+            step.granularity,
+            step.id,
+            table,
+            schema,
+            errors,
+            require_history=True,
         )
         self._validate_periods(
             step.current, step.previous, step.time_column, step.id, table, errors
@@ -236,12 +242,26 @@ class PlanValidator:
     ) -> None:
         self._validate_metric_column(step.metric, step.aggregation, step.id, table, schema, errors)
         self._validate_time_column(
-            step.time_column, step.granularity, step.id, table, schema, errors
+            step.time_column,
+            step.granularity,
+            step.id,
+            table,
+            schema,
+            errors,
+            require_history=True,
         )
-        if step.method == "ratio" and step.threshold > 1:
+        if step.threshold is not None and step.method == "ratio" and step.threshold > 1:
             errors.add(
                 "INVALID_PARAM",
                 f"环比阈值应在 0~1 之间（当前 {step.threshold}）",
+                step_id=step.id,
+            )
+        if step.threshold is not None and step.method in {"zscore", "mad"} and step.threshold <= 1:
+            label = "z-score" if step.method == "zscore" else "稳健 MAD"
+            errors.add(
+                "INVALID_PARAM",
+                f"{label} 阈值应为标准差倍数（通常 2~3.5，当前 {step.threshold}）；"
+                "可省略 threshold 使用默认值",
                 step_id=step.id,
             )
 
@@ -266,7 +286,13 @@ class PlanValidator:
                 column=column.name,
             )
         self._validate_time_column(
-            step.time_column, step.granularity, step.id, table, schema, errors
+            step.time_column,
+            step.granularity,
+            step.id,
+            table,
+            schema,
+            errors,
+            require_history=True,
         )
         self._validate_periods(
             step.current, step.previous, step.time_column, step.id, table, errors
@@ -461,6 +487,8 @@ class PlanValidator:
         table: TableInfo,
         schema: list[str],
         errors: _ErrorCollector,
+        *,
+        require_history: bool = False,
     ) -> ColumnInfo | None:
         column = self._resolve(name, step_id, table, schema, errors)
         if column is None:
@@ -473,6 +501,18 @@ class PlanValidator:
                 column=column.name,
             )
             return column
+        if require_history:
+            period_count = int(column.temporal.get("period_count") or 0)
+            if 0 < period_count < 2:
+                errors.add(
+                    "INSUFFICIENT_PERIODS",
+                    (
+                        f"「{column.name}」只有 {period_count} 个周期，无法做时间异动；"
+                        "该文件缺少历史周期，请改用截面分布分析（按维度分组汇总）"
+                    ),
+                    step_id=step_id,
+                    column=column.name,
+                )
         stored = str(column.temporal.get("granularity") or "")
         if (
             stored in _GRANULARITY_RANK
