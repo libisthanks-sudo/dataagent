@@ -9,6 +9,7 @@ interface DatasetDetailProps {
   loadingProfile: boolean;
   deleting: boolean;
   onDelete: () => void;
+  onOpenChat: () => void;
 }
 
 export function DatasetDetail({
@@ -17,6 +18,7 @@ export function DatasetDetail({
   loadingProfile,
   deleting,
   onDelete,
+  onOpenChat,
 }: DatasetDetailProps) {
   const report = dataset.parse_report ?? {};
 
@@ -36,9 +38,14 @@ export function DatasetDetail({
             {formatDateTime(dataset.created_at)}
           </p>
         </div>
-        <button type="button" className="btn-ghost-danger" onClick={onDelete} disabled={deleting}>
-          {deleting ? "删除中…" : "删除数据集"}
-        </button>
+        <div className="detail-actions">
+          <button type="button" className="btn-primary btn-chat" onClick={onOpenChat}>
+            开始问数
+          </button>
+          <button type="button" className="btn-ghost-danger" onClick={onDelete} disabled={deleting}>
+            {deleting ? "删除中…" : "删除数据集"}
+          </button>
+        </div>
       </header>
 
       <div className="meta-chips">

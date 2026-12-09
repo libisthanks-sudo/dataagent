@@ -1,13 +1,15 @@
 import { useEffect, useState } from "react";
 
 import { api } from "./api/client";
+import { ChatPage } from "./pages/ChatPage";
 import { DatasetsPage } from "./pages/DatasetsPage";
 import { LoginPage } from "./pages/LoginPage";
-import type { User } from "./types";
+import type { Dataset, User } from "./types";
 
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [checking, setChecking] = useState(true);
+  const [chatDataset, setChatDataset] = useState<Dataset | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -40,7 +42,13 @@ export default function App() {
       // 会话可能已过期；无论如何回到登录页
     } finally {
       setUser(null);
+      setChatDataset(null);
     }
+  }
+
+  function handleSessionExpired() {
+    setUser(null);
+    setChatDataset(null);
   }
 
   if (checking) {
@@ -67,11 +75,24 @@ export default function App() {
     return <LoginPage onLogin={setUser} />;
   }
 
+  if (chatDataset) {
+    return (
+      <ChatPage
+        user={user}
+        dataset={chatDataset}
+        onBack={() => setChatDataset(null)}
+        onLogout={handleLogout}
+        onSessionExpired={handleSessionExpired}
+      />
+    );
+  }
+
   return (
     <DatasetsPage
       user={user}
       onLogout={handleLogout}
-      onSessionExpired={() => setUser(null)}
+      onSessionExpired={handleSessionExpired}
+      onOpenChat={setChatDataset}
     />
   );
 }

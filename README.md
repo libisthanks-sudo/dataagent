@@ -98,8 +98,14 @@ docker run -p 8000:8000 -v dataagent-data:/data \
 | `BOOTSTRAP_EMAIL` / `BOOTSTRAP_PASSWORD` | 空 | 启动时引导创建账号 |
 | `FRONTEND_DIST` | `./static` | 前端构建产物目录（存在时由后端托管 SPA） |
 | `CORS_ORIGINS` | `["http://localhost:5173"]` | 前后端分离开发时的允许来源 |
+| `LLM_BASE_URL` | `https://api.openai.com/v1` | OpenAI 兼容网关地址（内部网关可覆盖） |
+| `LLM_API_KEY` | 空 | 未配置时自动走规则模板降级（全链路可出结果） |
+| `LLM_MODEL` | `gpt-4o-mini` | 计划生成与结论合成使用的模型 |
+| `STEP_TIMEOUT_SECONDS` | `30` | 单分析步骤超时；超时中止该步并返回部分结论 |
+| `RESULT_MAX_ROWS` / `RESULT_MAX_COLUMNS` | `50` / `10` | 结果规整上限（进入响应与上下文） |
+| `CACHE_TTL_SECONDS` | `3600` | 执行结果缓存 `(dataset_id, version, plan_hash)` 的 TTL |
 
-## P0 交付范围（本阶段）
+## P0 交付范围
 
 - **工程骨架**：monorepo、`domain/interfaces.py` 接口锚点、模块单向依赖校验、CI（ruff + pytest + 前端构建）、Docker 单容器。
 - **REST 契约冻结**：`docs/api.md`（认证 / 数据集 / 画像；会话与洞察接口面已冻结待 P1/P2 实现）。
@@ -107,6 +113,16 @@ docker run -p 8000:8000 -v dataagent-data:/data \
 - **Semantics 列画像**：`semantic_type` / `dtype` / 时间格式与粒度 / 枚举值 / 数值统计 / `metric_kind` / 业务同义词；≤10 万行全量，更大按「前 10 万行 + 均匀抽样」并标注置信度。
 - **Platform 基础**：bcrypt + 会话 Cookie 登录（`AuthProvider` 预留 SSO/OIDC）、`check_access` 文件级 ACL 单一强制点、append-only 审计、进程内缓存。
 - **前端**：登录页、数据集管理页、拖拽上传、画像「已就绪」卡片（语义标签 / 枚举 / 指标口径 / 同义词 / 采样置信度）。
+
+## P1 交付范围（问数闭环 S1）
+
+- **计划 DSL + 确定性编译器**（`domain/execution`）：白名单步骤（filter / group_agg / compare_period / anomaly_detect / attribute / drilldown / sort / top_n / limit / export）；`validate(plan, profile)` 对照列画像拦截幻觉列名、非法枚举、类型与时间粒度不匹配；`compile(plan, profile)` 输出确定性 DuckDB SQL。**LLM 只生成计划 JSON，绝不直接生成 SQL**；校验失败会把错误反馈给 LLM 做一次修订重试，再失败则降级规则模板。
+- **执行器**：DuckDB 按请求开合（内存库 + Parquet 快照视图）；单步骤超时 30s 通过 `interrupt()` 中止并返回部分结论；结果规整 ≤50 行 × ≤10 列、数值保留有效位。
+- **编排**：会话锁定数据集版本、多轮 filter 栈、意图识别、LLM Provider 抽象（OpenAI 兼容 + JSON schema 结构化输出 + 流式）、ContextBuilder 令牌预算（输入 ≤16K / 输出 ≤4K，画像压缩 > 结果压缩 > 丢弃最老轮次，原始数据行永不进入上下文）。
+- **SSE 与异步**：`message_delta / plan_ready / step_started / step_done / result / charts / trace_update / done / error`；进程内 asyncio 任务池 + `jobs` 状态机落库（重启后 running→failed）；`Last-Event-ID` 断点续传；首字节立即返回。
+- **Trust**：步骤预览确认（会话级开关默认开；洞察类计划强制预览）、推导轨迹持久化（计划 JSON + 编译 SQL + 数据集版本 + 摘要 + 耗时，两层可审计）。
+- **结果缓存**：`(dataset_id, dataset_version, plan_hash)` 键缓存，同计划不重算。
+- **前端**：对话页（消息流 + SSE 增量回答）、计划预览确认面板（可展开 SQL）、ECharts 图表、推导轨迹时间线、结果表。
 
 ## 测试与质量
 

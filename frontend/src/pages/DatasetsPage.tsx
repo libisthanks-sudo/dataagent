@@ -11,9 +11,15 @@ interface DatasetsPageProps {
   user: User;
   onLogout: () => void;
   onSessionExpired: () => void;
+  onOpenChat: (dataset: Dataset) => void;
 }
 
-export function DatasetsPage({ user, onLogout, onSessionExpired }: DatasetsPageProps) {
+export function DatasetsPage({
+  user,
+  onLogout,
+  onSessionExpired,
+  onOpenChat,
+}: DatasetsPageProps) {
   const [datasets, setDatasets] = useState<Dataset[]>([]);
   const [listLoading, setListLoading] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -225,6 +231,7 @@ export function DatasetsPage({ user, onLogout, onSessionExpired }: DatasetsPageP
               loadingProfile={detailLoading || profile === null}
               deleting={deleting}
               onDelete={handleDelete}
+              onOpenChat={() => onOpenChat(detail)}
             />
           ) : detailLoading || selectedId ? (
             <div className="panel-loading">
