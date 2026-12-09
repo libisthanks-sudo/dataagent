@@ -98,3 +98,18 @@ def sales_dataset(auth_client: TestClient, tmp_path: Path) -> dict[str, Any]:
         )
     assert response.status_code == 201, response.text
     return response.json()["dataset"]
+
+
+@pytest.fixture
+def single_period_dataset(auth_client: TestClient, tmp_path: Path) -> dict[str, Any]:
+    """只有 1 个历史周期的销售样例（洞察降级夹具）。"""
+    from tests.helpers import write_single_period_workbook
+
+    path = write_single_period_workbook(tmp_path / "单周期.xlsx")
+    with path.open("rb") as handle:
+        response = auth_client.post(
+            "/api/datasets",
+            files={"file": (path.name, handle, "application/octet-stream")},
+        )
+    assert response.status_code == 201, response.text
+    return response.json()["dataset"]

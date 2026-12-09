@@ -87,8 +87,9 @@ class AnomalyDetectStep(_StepBase):
     metric: str
     time_column: str
     granularity: Granularity = "month"
-    threshold: float = Field(default=0.1, ge=0, le=100)
-    method: Literal["ratio", "zscore"] = "ratio"
+    # None = 按 method 使用服务端默认阈值（ratio 5% / zscore 2σ / MAD 3.5）
+    threshold: float | None = Field(default=None, ge=0, le=100)
+    method: Literal["ratio", "zscore", "mad"] = "ratio"
     aggregation: AggFunction = "sum"
 
 
@@ -262,9 +263,13 @@ def step_summary(step: _StepBase) -> str:
     if isinstance(step, ComparePeriodStep):
         return f"对比「{step.metric}」最近两个{_granularity_label(step.granularity)}期"
     if isinstance(step, AnomalyDetectStep):
+        method_label = {"ratio": "环比阈值", "zscore": "z-score 阈值", "mad": "稳健 MAD 阈值"}[
+            step.method
+        ]
+        threshold_label = "默认" if step.threshold is None else str(step.threshold)
         return (
             f"检测「{step.metric}」按{_granularity_label(step.granularity)}的异动"
-            f"（{'环比阈值' if step.method == 'ratio' else 'z-score'} {step.threshold}）"
+            f"（{method_label} {threshold_label}）"
         )
     if isinstance(step, AttributeStep):
         return (

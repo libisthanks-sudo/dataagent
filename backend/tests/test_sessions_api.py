@@ -265,3 +265,100 @@ def test_stream_from_skips_previous_done_for_second_query(
         event["data"].get("plan_id") for event in second_events if event["type"] == "done"
     }
     assert done_plan_ids == {second["plan"]["id"]}
+
+
+# ---------------------------------------------------------------------------
+# P2：引导式模板 / 导出 / 分享回放
+# ---------------------------------------------------------------------------
+
+
+def test_guided_templates_and_template_run_api(
+    auth_client: TestClient, sales_dataset: dict[str, Any]
+) -> None:
+    session = _create_session(auth_client, sales_dataset["id"])
+    capabilities = auth_client.get(f"/api/sessions/{session['id']}/capabilities")
+    assert capabilities.status_code == 200, capabilities.text
+    assert capabilities.json()["mode"] == "guided"
+    assert capabilities.json()["llm_available"] is False
+
+    templates = auth_client.get(f"/api/sessions/{session['id']}/templates")
+    assert templates.status_code == 200, templates.text
+    payload = templates.json()
+    assert payload["mode"] == "guided"
+    ids = {item["id"] for item in payload["templates"]}
+    assert {"overview_total", "by_dimension", "period_compare", "anomaly_attribution"} <= ids
+
+    run = auth_client.post(f"/api/sessions/{session['id']}/templates/overview_total")
+    assert run.status_code == 202, run.text
+    body = run.json()
+    assert body["template_id"] == "overview_total"
+    assert body["plan"]["status"] == "pending_confirmation"
+    confirmed = auth_client.post(
+        f"/api/sessions/{session['id']}/plans/{body['plan']['id']}/confirm",
+        json={"approved": True},
+    )
+    assert confirmed.status_code == 202, confirmed.text
+    events = _read_events(auth_client, session["id"])
+    assert events[-1]["type"] == "done"
+    assert events[-1]["data"]["status"] == "succeeded"
+
+
+def test_export_xlsx_and_png_files(auth_client: TestClient, sales_dataset: dict[str, Any]) -> None:
+    session = _create_session(auth_client, sales_dataset["id"])
+    body = auth_client.post(
+        f"/api/sessions/{session['id']}/messages", json={"text": "各区域收入"}
+    ).json()
+    auth_client.post(
+        f"/api/sessions/{session['id']}/plans/{body['plan']['id']}/confirm",
+        json={"approved": True},
+    )
+    _read_events(auth_client, session["id"])
+
+    xlsx = auth_client.post(f"/api/sessions/{session['id']}/export", json={"format": "xlsx"})
+    assert xlsx.status_code == 200, xlsx.text
+    assert xlsx.content[:2] == b"PK"  # xlsx = zip
+    assert "attachment" in xlsx.headers["content-disposition"]
+
+    png = auth_client.post(f"/api/sessions/{session['id']}/export", json={"format": "png"})
+    assert png.status_code == 200, png.text
+    assert png.headers["content-type"] == "image/png"
+    assert png.content[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_share_link_and_public_replay(
+    auth_client: TestClient, sales_dataset: dict[str, Any]
+) -> None:
+    session = _create_session(auth_client, sales_dataset["id"], "华东销售分析")
+    body = auth_client.post(
+        f"/api/sessions/{session['id']}/messages", json={"text": "各区域收入"}
+    ).json()
+    auth_client.post(
+        f"/api/sessions/{session['id']}/plans/{body['plan']['id']}/confirm",
+        json={"approved": True},
+    )
+    _read_events(auth_client, session["id"])
+
+    created = auth_client.post(f"/api/sessions/{session['id']}/share")
+    assert created.status_code == 201, created.text
+    share = created.json()
+    assert share["token"].startswith("sh_")
+    assert share["url"] == f"/share/{share['token']}"
+
+    # 只读数据面不要求登录（能力 token 即授权）
+    anonymous = TestClient(auth_client.app)
+    data = anonymous.get(f"/api/share/{share['token']}")
+    assert data.status_code == 200, data.text
+    payload = data.json()
+    assert payload["dataset"]["version"] == session["dataset_version"]
+    assert payload["session"]["title"] == "华东销售分析"
+    assert payload["messages"]
+    assert payload["trace"]
+    assert payload["replay"]["available"] is True
+    assert payload["replay"]["verified"] is True
+    assert any(item["step_type"] == "group_agg" for item in payload["replay"]["results"])
+
+    view = anonymous.get(f"/share/{share['token']}")
+    assert view.status_code == 200, view.text
+    assert view.json()["token"] == share["token"]
+
+    assert anonymous.get("/api/share/sh_invalid").status_code == 404

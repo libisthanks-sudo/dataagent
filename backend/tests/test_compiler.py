@@ -512,3 +512,140 @@ def test_top_n_without_column_uses_last_column(tmp_path: Path) -> None:
         -1
     ].rows
     assert rows == [{"渠道": "电商", "收入_sum": 39700.5}]
+
+
+# ---------------------------------------------------------------------------
+# P2：异动显著性 / 贡献度分解维度总量 / 周期不足降级
+# ---------------------------------------------------------------------------
+
+
+def test_anomaly_outputs_significance_columns(tmp_path: Path) -> None:
+    parquet = build_parquet(tmp_path / "table_1.parquet")
+    service = _service()
+    plan = _single(
+        {
+            "id": "step_1",
+            "type": "anomaly_detect",
+            "metric": "收入",
+            "time_column": "月份",
+            "granularity": "month",
+            "method": "ratio",
+        }
+    )
+    service.validate(plan, sales_profile_dict())
+    rows = service.execute(service.compile(plan, sales_profile_dict()), sales_artifact(parquet))[
+        -1
+    ].rows
+    assert set(rows[0]) >= {"mad_score", "period_count", "is_significant", "zscore"}
+    assert all(row["period_count"] == 4 for row in rows)
+    # 4 个周期 < 8：不出显著性结论（NULL），只按幅度阈值判断
+    assert all(row["is_significant"] is None for row in rows)
+
+
+def test_anomaly_mad_method_flags_outlier_with_nine_periods(tmp_path: Path) -> None:
+    import duckdb
+
+    path = tmp_path / "long.parquet"
+    connection = duckdb.connect()
+    try:
+        connection.execute('CREATE TABLE "table_1" (月份 VARCHAR, 收入 DOUBLE)')
+        values = [100.0, 102.0, 99.0, 101.0, 98.0, 103.0, 100.0, 101.0, 500.0]
+        connection.executemany(
+            'INSERT INTO "table_1" VALUES (?, ?)',
+            [(f"2026-{index + 1:02d}", value) for index, value in enumerate(values)],
+        )
+        connection.execute(f"COPY \"table_1\" TO '{path}' (FORMAT PARQUET)")
+    finally:
+        connection.close()
+
+    profile = sales_profile_dict()
+    for column in profile["tables"][0]["columns"]:
+        if column["name"] == "月份":
+            column["temporal"] = {**column["temporal"], "period_count": 9}
+    service = _service()
+    plan = _single(
+        {
+            "id": "step_1",
+            "type": "anomaly_detect",
+            "metric": "收入",
+            "time_column": "月份",
+            "granularity": "month",
+            "method": "mad",
+        }
+    )
+    service.validate(plan, profile)
+    rows = service.execute(service.compile(plan, profile), sales_artifact(path))[-1].rows
+    latest = rows[-1]
+    assert latest["period_count"] == 9
+    assert latest["is_anomaly"] is True
+    assert latest["is_significant"] is True
+    assert latest["mad_score"] > 3.5
+
+
+def test_attribute_outputs_dimension_totals(tmp_path: Path) -> None:
+    parquet = build_parquet(tmp_path / "table_1.parquet")
+    service = _service()
+    plan = _single(
+        {
+            "id": "step_1",
+            "type": "attribute",
+            "metric": "收入",
+            "time_column": "月份",
+            "granularity": "month",
+            "dimensions": ["区域", "渠道"],
+            "top_k": 5,
+        }
+    )
+    service.validate(plan, sales_profile_dict())
+    rows = service.execute(service.compile(plan, sales_profile_dict()), sales_artifact(parquet))[
+        -1
+    ].rows
+    by_dimension: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        assert row["dimension_delta"] is not None
+        assert row["dimension_gross"] is not None
+        by_dimension.setdefault(row["dimension"], []).append(row)
+    totals = {dimension: items[0]["dimension_delta"] for dimension, items in by_dimension.items()}
+    # 可加性恒等式：各维度成员 Δ 之和 = 该维度总变化（维度间应一致）
+    assert totals["区域"] == pytest.approx(totals["渠道"])
+    for items in by_dimension.values():
+        delta_sum = sum(item["delta"] for item in items)
+        assert delta_sum == pytest.approx(items[0]["dimension_delta"])
+
+
+def test_validator_rejects_insufficient_periods() -> None:
+    profile = sales_profile_dict()
+    for column in profile["tables"][0]["columns"]:
+        if column["name"] == "月份":
+            column["temporal"] = {**column["temporal"], "period_count": 1}
+    service = _service()
+    plan = _single(
+        {
+            "id": "step_1",
+            "type": "anomaly_detect",
+            "metric": "收入",
+            "time_column": "月份",
+        }
+    )
+    with pytest.raises(PlanValidationError) as excinfo:
+        service.validate(plan, profile)
+    codes = _codes(excinfo.value)
+    assert "INSUFFICIENT_PERIODS" in codes
+    assert "截面" in excinfo.value.errors[0]["message"]
+
+
+def test_zscore_threshold_must_be_std_multiple() -> None:
+    service = _service()
+    plan = _single(
+        {
+            "id": "step_1",
+            "type": "anomaly_detect",
+            "metric": "收入",
+            "time_column": "月份",
+            "method": "zscore",
+            "threshold": 0.05,
+        }
+    )
+    with pytest.raises(PlanValidationError) as excinfo:
+        service.validate(plan, sales_profile_dict())
+    assert "INVALID_PARAM" in _codes(excinfo.value)

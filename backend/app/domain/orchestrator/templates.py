@@ -1,14 +1,23 @@
 """引导式模板计划器（无 LLM 的确定性降级路径）。
 
 架构文档 2.9：LLM 不可用时，预置问题模板直接映射为分析计划走确定性执行。
-P1 的模板覆盖问数（S1）与基础对比/异动计划；它同时也是单测与演示环境
-在没有外部 LLM 凭据时的默认计划器。
+本模块同时承担三件事：
+
+1. **规则计划生成**：自然语言 → 分析计划（用于 LLM 失败时的降级）；
+2. **引导式模板**：按列画像生成问数 / 对比 / 异动归因模板，模板直接映射为
+   分析计划，全链路不依赖 LLM（``guided_templates`` / ``build_guided``）；
+3. **多轮下钻**：继承会话 filter 栈，支持「为什么华东收入降了 → 渠道B里什么
+   产品掉的」这类追问（``_inherited_filters`` + drilldown/attribute）。
+
+模板与规则生成的产物都必须通过 ``ExecutionService.validate`` 才能执行，
+因此这里的每一步都只引用列画像中的真实列与合法枚举。
 """
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from typing import Any
 
 from app.config import Settings
 from app.domain.execution.plan import (
@@ -16,6 +25,7 @@ from app.domain.execution.plan import (
     AnomalyDetectStep,
     AttributeStep,
     ComparePeriodStep,
+    DrilldownStep,
     FilterCondition,
     FilterStep,
     GroupAggStep,
@@ -26,13 +36,29 @@ from app.domain.execution.plan import (
 from app.domain.execution.profile import ColumnInfo, DatasetProfile, TableInfo
 from app.errors import PlanGenerationError
 
-_INSIGHT_HINTS = ("为什么", "原因", "异动", "降了", "跌了", "上涨", "下降", "涨了", "变化", "归因")
+_INSIGHT_HINTS = (
+    "为什么",
+    "原因",
+    "异动",
+    "降了",
+    "掉了",
+    "跌了",
+    "上涨",
+    "下降",
+    "下滑",
+    "下跌",
+    "涨了",
+    "变化",
+    "归因",
+)
 _COMPARE_HINTS = ("环比", "同比", "对比", "较上期")
 _COUNT_HINTS = ("多少行", "多少条", "数量", "几条", "计数")
 _LAST_MONTH_HINTS = ("上月", "上个月", "最近一个月", "最近1个月", "最近一期", "上一个周期")
 _THIS_MONTH_HINTS = ("本月", "这个月", "当期")
-_CARRY_HINTS = ("其中", "里面", "继续", "再按", "下钻", "细分")
+_CARRY_HINTS = ("其中", "里面", "里", "继续", "再按", "下钻", "细分", "进一步", "往下")
+_DELTA_HINTS = ("掉", "降", "跌", "涨", "变化", "下滑", "下跌", "增长")
 _TOP_PATTERN = re.compile(r"(?:top|前)\s*(\d{1,3})", re.IGNORECASE)
+_MISSING_PERIODS_NOTE = "该文件缺少历史周期，无法做时间异动，以下为截面分布分析"
 
 
 @dataclass(slots=True)
@@ -42,10 +68,33 @@ class TemplatePlanResult:
     degraded_reason: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class GuidedTemplate:
+    """引导式问题模板（前端在 LLM 不可用时展示）。"""
+
+    id: str
+    kind: str  # query / compare / attribution
+    title: str
+    question: str
+    description: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "id": self.id,
+            "kind": self.kind,
+            "title": self.title,
+            "question": self.question,
+            "description": self.description,
+        }
+
+
 class TemplatePlanner:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
 
+    # ==================================================================
+    # 规则计划生成（LLM 降级路径）
+    # ==================================================================
     def build(
         self,
         question: str,
@@ -75,75 +124,96 @@ class TemplatePlanner:
         inherited = self._inherited_filters(filters or [], table, text)
         for condition in inherited:
             steps.append(FilterStep(id=next_id(), type="filter", condition=condition))
+        # 本轮问题里点名的类别值（如「华东」「电商」）也落成 filter，
+        # 这样归因/下钻与后续轮次共享同一份可回放的筛选上下文。
+        for condition in self._mentioned_value_filters(text, table, inherited):
+            steps.append(FilterStep(id=next_id(), type="filter", condition=condition))
 
-        intent = "query"
-
-        if any(hint in text for hint in _INSIGHT_HINTS) and metric is not None:
-            if time_column is None:
-                raise PlanGenerationError(
-                    "该问题需要时间列做异动/归因分析，但数据集中没有识别到时间列"
-                )
-            period_count = int(time_column.temporal.get("period_count") or 0)
-            if period_count < 2:
-                raise PlanGenerationError(
-                    "该文件缺少至少 2 个历史周期，无法做时间异动；请改为问数或上传含历史周期的数据"
-                )
-            intent = "attribution"
-            granularity = str(time_column.temporal.get("granularity") or "month")
-            attribute_dims = dimensions or self._default_dimensions(table, time_column)
-            steps.extend(
-                [
-                    AnomalyDetectStep(
-                        id=next_id(),
-                        type="anomaly_detect",
-                        metric=metric.name,
-                        time_column=time_column.name,
-                        granularity=granularity,
-                        threshold=0.05,
-                        method="ratio",
-                        aggregation="sum",
-                    ),
-                    AttributeStep(
-                        id=next_id(),
-                        type="attribute",
-                        metric=metric.name,
-                        time_column=time_column.name,
-                        granularity=granularity,
-                        dimensions=[dimension.name for dimension in attribute_dims[:3]],
-                        top_k=5,
-                        aggregation="sum",
-                    ),
-                ]
-            )
-            return TemplatePlanResult(
-                plan=AnalysisPlan(
-                    table=table.name, intent=intent, steps=steps, rationale="规则模板：异动归因"
-                ),
+        # 1) 多轮追问：已有筛选上下文 + 下钻措辞 → 在已筛选子集上继续分解
+        if inherited and self._is_drill_context(text, dimensions, metric):
+            return self._build_drilldown(
+                text=text,
+                table=table,
+                metric=self._pick_additive_metric(text, table) or metric,
+                time_column=time_column,
+                dimensions=dimensions,
+                steps=steps,
+                next_id=next_id,
                 notes=notes,
             )
 
+        # 2) 异动归因
+        if any(hint in text for hint in _INSIGHT_HINTS) and metric is not None:
+            if metric.metric_kind != "summable" and _mention_score(text, metric) > 0:
+                # 点名了均值/比率指标：只做异动检测（avg 口径），不静默换成别的指标；
+                # 贡献度分解对非可加指标不成立，明确提示改用可加口径。
+                notes.append(
+                    f"「{metric.name}」的指标类型是 {metric.metric_kind}，不满足可加性；"
+                    "本次仅输出异动检测，贡献度分解请改用可加指标（金额/数量）。"
+                )
+                return self._build_insight(
+                    table=table,
+                    metric=metric,
+                    time_column=time_column,
+                    dimensions=dimensions,
+                    steps=steps,
+                    next_id=next_id,
+                    notes=notes,
+                    aggregation="avg",
+                    allow_attribution=False,
+                )
+            additive = self._pick_additive_metric(text, table)
+            if additive is None:
+                raise PlanGenerationError(
+                    "数据集中没有可加指标（summable），无法做异动归因；"
+                    "请在问题中指定可加指标（如金额/数量）"
+                )
+            return self._build_insight(
+                table=table,
+                metric=additive,
+                time_column=time_column,
+                dimensions=dimensions,
+                steps=steps,
+                next_id=next_id,
+                notes=notes,
+            )
+
+        # 3) 周期对比
         if any(hint in text for hint in _COMPARE_HINTS) and metric is not None:
             if time_column is None:
                 raise PlanGenerationError("周期对比需要时间列，但数据集中没有识别到时间列")
-            intent = "compare"
+            if _period_count(time_column) < 2:
+                reason = f"该文件仅有 {_period_count(time_column)} 个历史周期，无法做周期对比"
+                notes.append(reason + "，以下为截面分布分析。")
+                return TemplatePlanResult(
+                    plan=self._build_cross_section(
+                        table=table,
+                        metric=metric,
+                        dimensions=dimensions,
+                        steps=steps,
+                        next_id=next_id,
+                    ),
+                    notes=notes,
+                    degraded_reason=reason,
+                )
             steps.append(
                 ComparePeriodStep(
                     id=next_id(),
                     type="compare_period",
                     metric=metric.name,
                     time_column=time_column.name,
-                    granularity=str(time_column.temporal.get("granularity") or "month"),
-                    aggregation="sum",
+                    granularity=_granularity(time_column),
+                    aggregation=_aggregation_for(metric),
                 )
             )
             return TemplatePlanResult(
                 plan=AnalysisPlan(
-                    table=table.name, intent=intent, steps=steps, rationale="规则模板：周期对比"
+                    table=table.name, intent="compare", steps=steps, rationale="规则模板：周期对比"
                 ),
                 notes=notes,
             )
 
-        # 问数 S1：相对时间筛选 → 分组聚合 → 排序
+        # 4) 问数 S1：相对时间筛选 → 分组聚合 → 排序
         if time_column is not None and metric is not None:
             period_value = self._relative_period(text, time_column)
             if period_value is not None:
@@ -167,7 +237,7 @@ class TemplatePlanner:
                     + "）"
                 )
         else:
-            metric_spec = MetricSpec(column=metric.name, function="sum")
+            metric_spec = MetricSpec(column=metric.name, function=_aggregation_for(metric))
 
         dimensions = dimensions[:4]
         if dimensions:
@@ -201,6 +271,7 @@ class TemplatePlanner:
                     metrics=[metric_spec],
                 )
             )
+            intent = "query"
 
         if not steps:  # pragma: no cover - 防御性兜底
             raise PlanGenerationError("无法为该问题生成分析计划，请补充指标与维度")
@@ -208,6 +279,339 @@ class TemplatePlanner:
         return TemplatePlanResult(
             plan=AnalysisPlan(
                 table=table.name, intent=intent, steps=steps, rationale="规则模板：问数"
+            ),
+            notes=notes,
+        )
+
+    # ------------------------------------------------------------------
+    # 引导式模板（LLM 断供时的确定性入口）
+    # ------------------------------------------------------------------
+    def guided_templates(self, dataset: DatasetProfile) -> list[GuidedTemplate]:
+        """按列画像生成可用的预置问题模板（无 LLM 也能执行）。"""
+        if not dataset.tables:
+            return []
+        table = dataset.tables[0]
+        metric = self._first_additive_metric(table) or self._first_metric(table)
+        dimension = self._first_dimension(table)
+        time_column = self._pick_time_column(table)
+        period_count = _period_count(time_column)
+
+        templates: list[GuidedTemplate] = []
+        if metric is not None:
+            templates.append(
+                GuidedTemplate(
+                    id="overview_total",
+                    kind="query",
+                    title=f"{metric.name}总览",
+                    question=f"{metric.name}总计是多少",
+                    description="单指标汇总，用于快速确认数据口径与量级",
+                )
+            )
+        if metric is not None and dimension is not None:
+            templates.append(
+                GuidedTemplate(
+                    id="by_dimension",
+                    kind="query",
+                    title=f"按{dimension.name}看{metric.name}",
+                    question=f"各{dimension.name}的{metric.name}",
+                    description=f"按{dimension.name}分组汇总，查看分布与排名",
+                )
+            )
+        if metric is not None and time_column is not None and period_count >= 2:
+            templates.append(
+                GuidedTemplate(
+                    id="period_compare",
+                    kind="compare",
+                    title="最近两期环比",
+                    question=f"{metric.name}最近两期环比",
+                    description="对比最近两个周期，确认变化幅度",
+                )
+            )
+            templates.append(
+                GuidedTemplate(
+                    id="anomaly_attribution",
+                    kind="attribution",
+                    title="异动归因向导",
+                    question=f"最近一期{metric.name}为什么变化",
+                    description="检测异动并拆解维度贡献，输出结论与证据表",
+                )
+            )
+        return templates
+
+    def build_guided(
+        self,
+        template_id: str,
+        dataset: DatasetProfile,
+        filters: list[dict[str, object]] | None = None,
+    ) -> TemplatePlanResult:
+        """把模板 ID 直接映射为分析计划（不经过 LLM，结果确定可复现）。"""
+        if not dataset.tables:
+            raise PlanGenerationError("数据集没有可用的表")
+        table = dataset.tables[0]
+        metric = self._first_additive_metric(table) or self._first_metric(table)
+        dimension = self._first_dimension(table)
+        time_column = self._pick_time_column(table)
+        notes: list[str] = []
+
+        steps: list[object] = []
+        step_index = 1
+
+        def next_id() -> str:
+            nonlocal step_index
+            step_id = f"step_{step_index}"
+            step_index += 1
+            return step_id
+
+        # 引导式模板是显式入口：无条件继承会话筛选上下文
+        for condition in self._stack_filters(filters or [], table):
+            steps.append(FilterStep(id=next_id(), type="filter", condition=condition))
+
+        if template_id == "overview_total":
+            if metric is None:
+                raise PlanGenerationError("数据集中没有可用于汇总的指标列")
+            steps.append(
+                GroupAggStep(
+                    id=next_id(),
+                    type="group_agg",
+                    dimensions=[],
+                    metrics=[MetricSpec(column=metric.name, function=_aggregation_for(metric))],
+                )
+            )
+            return TemplatePlanResult(
+                plan=AnalysisPlan(
+                    table=table.name, intent="query", steps=steps, rationale="引导式模板：总览"
+                ),
+                notes=notes,
+            )
+
+        if template_id == "by_dimension":
+            if metric is None or dimension is None:
+                raise PlanGenerationError("缺少可用的指标或维度列，无法生成分布模板")
+            metric_spec = MetricSpec(column=metric.name, function=_aggregation_for(metric))
+            steps.append(
+                GroupAggStep(
+                    id=next_id(),
+                    type="group_agg",
+                    dimensions=[dimension.name],
+                    metrics=[metric_spec],
+                )
+            )
+            steps.append(
+                SortStep(
+                    id=next_id(),
+                    type="sort",
+                    column=_metric_alias(metric_spec),
+                    direction="desc",
+                )
+            )
+            return TemplatePlanResult(
+                plan=AnalysisPlan(
+                    table=table.name, intent="query", steps=steps, rationale="引导式模板：分布"
+                ),
+                notes=notes,
+            )
+
+        if template_id == "period_compare":
+            if metric is None or time_column is None:
+                raise PlanGenerationError("缺少指标或时间列，无法生成对比模板")
+            steps.append(
+                ComparePeriodStep(
+                    id=next_id(),
+                    type="compare_period",
+                    metric=metric.name,
+                    time_column=time_column.name,
+                    granularity=_granularity(time_column),
+                    aggregation=_aggregation_for(metric),
+                )
+            )
+            return TemplatePlanResult(
+                plan=AnalysisPlan(
+                    table=table.name, intent="compare", steps=steps, rationale="引导式模板：对比"
+                ),
+                notes=notes,
+            )
+
+        if template_id == "anomaly_attribution":
+            additive = self._first_additive_metric(table)
+            if additive is None:
+                raise PlanGenerationError("数据集中没有可加指标，无法做贡献度分解")
+            return self._build_insight(
+                table=table,
+                metric=additive,
+                time_column=time_column,
+                dimensions=self._default_dimensions(table, time_column),
+                steps=steps,
+                next_id=next_id,
+                notes=notes,
+            )
+
+        raise PlanGenerationError(f"未知的引导式模板：{template_id}")
+
+    # ------------------------------------------------------------------
+    # 计划分支
+    # ------------------------------------------------------------------
+    def _build_insight(
+        self,
+        *,
+        table: TableInfo,
+        metric: ColumnInfo,
+        time_column: ColumnInfo | None,
+        dimensions: list[ColumnInfo],
+        steps: list[object],
+        next_id: Any,
+        notes: list[str],
+        aggregation: str = "sum",
+        allow_attribution: bool = True,
+    ) -> TemplatePlanResult:
+        """异动归因；周期不足 2 时降级为截面分布分析并明示。"""
+        if time_column is None or _period_count(time_column) < 2:
+            reason = (
+                "该文件没有识别到时间列"
+                if time_column is None
+                else f"该文件仅有 {_period_count(time_column)} 个历史周期"
+            )
+            notes.append(f"{reason}，无法做时间异动，以下为截面分布分析。")
+            cross_section = self._build_cross_section(
+                table=table, metric=metric, dimensions=dimensions, steps=steps, next_id=next_id
+            )
+            return TemplatePlanResult(
+                plan=cross_section, notes=notes, degraded_reason=_MISSING_PERIODS_NOTE
+            )
+
+        attribute_dims = dimensions or self._default_dimensions(table, time_column)
+        if not attribute_dims:
+            notes.append("没有可用的类别维度，仅输出异动检测结果。")
+        steps.append(
+            AnomalyDetectStep(
+                id=next_id(),
+                type="anomaly_detect",
+                metric=metric.name,
+                time_column=time_column.name,
+                granularity=_granularity(time_column),
+                threshold=None,
+                method="ratio",
+                aggregation=aggregation,
+            )
+        )
+        if attribute_dims and allow_attribution:
+            steps.append(
+                AttributeStep(
+                    id=next_id(),
+                    type="attribute",
+                    metric=metric.name,
+                    time_column=time_column.name,
+                    granularity=_granularity(time_column),
+                    dimensions=[dimension.name for dimension in attribute_dims[:3]],
+                    top_k=self.settings.attribution_top_k,
+                    aggregation="sum",
+                )
+            )
+        return TemplatePlanResult(
+            plan=AnalysisPlan(
+                table=table.name, intent="attribution", steps=steps, rationale="规则模板：异动归因"
+            ),
+            notes=notes,
+        )
+
+    def _build_cross_section(
+        self,
+        *,
+        table: TableInfo,
+        metric: ColumnInfo,
+        dimensions: list[ColumnInfo],
+        steps: list[object],
+        next_id: Any,
+    ) -> AnalysisPlan:
+        """截面分布分析：按维度成员聚合，回答「哪里占比最高/最低」。"""
+        dims = dimensions or self._default_dimensions(table, None)
+        metric_spec = MetricSpec(column=metric.name, function=_aggregation_for(metric))
+        steps.append(
+            GroupAggStep(
+                id=next_id(),
+                type="group_agg",
+                dimensions=[dimension.name for dimension in dims[:3]],
+                metrics=[metric_spec],
+            )
+        )
+        if dims:
+            steps.append(
+                SortStep(
+                    id=next_id(),
+                    type="sort",
+                    column=_metric_alias(metric_spec),
+                    direction="desc",
+                )
+            )
+        return AnalysisPlan(
+            table=table.name,
+            intent="query",
+            steps=steps,
+            rationale="截面分布分析（缺少历史周期，时间异动不可用）",
+        )
+
+    def _build_drilldown(
+        self,
+        *,
+        text: str,
+        table: TableInfo,
+        metric: ColumnInfo | None,
+        time_column: ColumnInfo | None,
+        dimensions: list[ColumnInfo],
+        steps: list[object],
+        next_id: Any,
+        notes: list[str],
+    ) -> TemplatePlanResult:
+        """多轮追问：在已筛选子集上按新维度继续拆解。"""
+        dims = dimensions or self._default_dimensions(table, time_column)
+        delta_question = any(hint in text for hint in _DELTA_HINTS)
+        if (
+            delta_question
+            and metric is not None
+            and time_column is not None
+            and _period_count(time_column) >= 2
+            and dims
+            and metric.metric_kind == "summable"
+        ):
+            # 「渠道B里什么产品掉的」：在继承筛选之上做贡献度分解
+            steps.append(
+                AttributeStep(
+                    id=next_id(),
+                    type="attribute",
+                    metric=metric.name,
+                    time_column=time_column.name,
+                    granularity=_granularity(time_column),
+                    dimensions=[dimension.name for dimension in dims[:3]],
+                    top_k=self.settings.attribution_top_k,
+                    aggregation="sum",
+                )
+            )
+            return TemplatePlanResult(
+                plan=AnalysisPlan(
+                    table=table.name,
+                    intent="attribution",
+                    steps=steps,
+                    rationale="多轮下钻：继承筛选上下文后做贡献度分解",
+                ),
+                notes=notes,
+            )
+
+        steps.append(
+            DrilldownStep(
+                id=next_id(),
+                type="drilldown",
+                dimensions=[dimension.name for dimension in dims[:3]],
+                metric=metric.name if metric is not None else None,
+                aggregation=_aggregation_for(metric) if metric is not None else "count",
+                filters=[],
+                top_k=10,
+            )
+        )
+        return TemplatePlanResult(
+            plan=AnalysisPlan(
+                table=table.name,
+                intent="drilldown",
+                steps=steps,
+                rationale="多轮下钻：继承筛选上下文后按新维度分解",
             ),
             notes=notes,
         )
@@ -228,6 +632,25 @@ class TemplatePlanner:
     @staticmethod
     def _metric_columns(table: TableInfo) -> list[ColumnInfo]:
         return [column for column in table.columns if column.semantic_type == "metric"]
+
+    @staticmethod
+    def _first_metric(table: TableInfo) -> ColumnInfo | None:
+        metrics = TemplatePlanner._metric_columns(table)
+        return metrics[0] if metrics else None
+
+    @staticmethod
+    def _first_additive_metric(table: TableInfo) -> ColumnInfo | None:
+        for column in TemplatePlanner._metric_columns(table):
+            if column.metric_kind == "summable" and column.is_numeric:
+                return column
+        return None
+
+    @staticmethod
+    def _first_dimension(table: TableInfo) -> ColumnInfo | None:
+        for column in table.columns:
+            if column.semantic_type == "categorical":
+                return column
+        return None
 
     def _pick_metric(self, text: str, table: TableInfo) -> ColumnInfo | None:
         candidates = self._metric_columns(table)
@@ -250,14 +673,23 @@ class TemplatePlanner:
         # 有多个指标且未点名：如果问题是计数类，交给 count
         return candidates[0] if not any(hint in text for hint in _COUNT_HINTS) else None
 
+    def _pick_additive_metric(self, text: str, table: TableInfo) -> ColumnInfo | None:
+        additive = [
+            column
+            for column in self._metric_columns(table)
+            if column.metric_kind == "summable" and column.is_numeric
+        ]
+        if not additive:
+            return None
+        mentioned = [column for column in additive if _mentioned(text, column)]
+        return mentioned[0] if mentioned else additive[0]
+
     @staticmethod
     def _pick_time_column(table: TableInfo) -> ColumnInfo | None:
         candidates = [column for column in table.columns if column.is_temporal]
         if not candidates:
             return None
-        candidates.sort(
-            key=lambda column: int(column.temporal.get("period_count") or 0), reverse=True
-        )
+        candidates.sort(key=lambda column: _period_count(column), reverse=True)
         return candidates[0]
 
     def _pick_dimensions(
@@ -315,6 +747,13 @@ class TemplatePlanner:
     ) -> list[FilterCondition]:
         if not any(hint in text for hint in _CARRY_HINTS):
             return []
+        return self._stack_filters(filters, table)
+
+    @staticmethod
+    def _stack_filters(
+        filters: list[dict[str, object]],
+        table: TableInfo,
+    ) -> list[FilterCondition]:
         inherited: list[FilterCondition] = []
         for item in filters:
             column_name = str(item.get("column") or "")
@@ -332,6 +771,69 @@ class TemplatePlanner:
             except Exception:  # pragma: no cover - 旧上下文的坏数据不影响新计划
                 continue
         return inherited
+
+    @staticmethod
+    def _mentioned_value_filters(
+        text: str,
+        table: TableInfo,
+        inherited: list[FilterCondition],
+    ) -> list[FilterCondition]:
+        """把问题中点名的类别枚举值落成 filter（如「华东」「电商」）。"""
+        existing = {(condition.column, str(condition.value)) for condition in inherited}
+        conditions: list[FilterCondition] = []
+        for column in table.columns:
+            if column.semantic_type != "categorical":
+                continue
+            allowed = column.enum_values()
+            if allowed is None:
+                continue
+            matched = [value for value in allowed if len(value) >= 2 and value in text]
+            if not matched:
+                continue
+            matched = [value for value in matched if (column.name, value) not in existing]
+            if not matched:
+                continue
+            if len(matched) == 1:
+                conditions.append(FilterCondition(column=column.name, op="eq", value=matched[0]))
+            else:
+                conditions.append(FilterCondition(column=column.name, op="in", value=matched[:20]))
+        return conditions
+
+    @staticmethod
+    def _is_drill_context(
+        text: str,
+        dimensions: list[ColumnInfo],
+        metric: ColumnInfo | None,
+    ) -> bool:
+        if any(hint in text for hint in _CARRY_HINTS):
+            return True
+        # 没点名指标、但点名了维度（如「渠道B里什么产品掉的」）也视为追问
+        return metric is None and bool(dimensions)
+
+
+# ---------------------------------------------------------------------------
+# 模块级工具
+# ---------------------------------------------------------------------------
+
+
+def _period_count(column: ColumnInfo | None) -> int:
+    if column is None:
+        return 0
+    try:
+        return int(column.temporal.get("period_count") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _granularity(column: ColumnInfo) -> str:
+    return str(column.temporal.get("granularity") or "month")
+
+
+def _aggregation_for(metric: ColumnInfo | None) -> str:
+    """按 metric_kind 选择合法聚合：可加指标求和，均值/比率类取均值。"""
+    if metric is not None and metric.metric_kind != "summable":
+        return "avg"
+    return "sum"
 
 
 def _metric_alias(metric: MetricSpec) -> str:
@@ -368,4 +870,8 @@ def _top_n(text: str) -> int | None:
     return None
 
 
-__all__ = ["TemplatePlanResult", "TemplatePlanner"]
+__all__ = [
+    "GuidedTemplate",
+    "TemplatePlanResult",
+    "TemplatePlanner",
+]

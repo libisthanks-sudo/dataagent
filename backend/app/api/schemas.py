@@ -155,6 +155,48 @@ class TraceOut(BaseModel):
     items: list[dict[str, Any]]
 
 
+# ---------------------------------------------------------------------------
+# P2：引导式模板 / 导出 / 分享
+# ---------------------------------------------------------------------------
+
+
+class CapabilitiesOut(BaseModel):
+    llm_configured: bool
+    llm_available: bool
+    mode: str
+    retry_after_seconds: int = 0
+    last_error: str | None = None
+
+
+class GuidedTemplateOut(BaseModel):
+    id: str
+    kind: str
+    title: str
+    question: str
+    description: str
+
+
+class TemplatesOut(CapabilitiesOut):
+    templates: list[GuidedTemplateOut] = Field(default_factory=list)
+
+
+class TemplateRunOut(MessageCreatedOut):
+    template_id: str
+    mode: str | None = None
+
+
+class ExportRequest(BaseModel):
+    format: str = Field(default="xlsx", pattern="^(xlsx|png)$")
+    step_id: str | None = Field(default=None, max_length=64)
+
+
+class ShareCreateOut(BaseModel):
+    token: str
+    url: str
+    created_at: str
+    dataset_version: int
+
+
 class ErrorBody(BaseModel):
     code: str
     message: str

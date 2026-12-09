@@ -25,10 +25,12 @@ from app.api.routes import auth as auth_routes
 from app.api.routes import datasets as dataset_routes
 from app.api.routes import health as health_routes
 from app.api.routes import sessions as session_routes
+from app.api.routes import share as share_routes
 from app.config import Settings, get_settings
 from app.db import Base, build_engine, build_session_factory, prepare_database_dir
 from app.domain.execution import ExecutionServiceImpl
 from app.domain.ingestion.service import IngestionServiceImpl
+from app.domain.insight import InsightServiceImpl
 from app.domain.orchestrator import OrchestratorServiceImpl
 from app.domain.platform import LocalAuthProvider, PlatformServiceImpl
 from app.domain.presentation import PresentationServiceImpl
@@ -64,8 +66,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     platform = PlatformServiceImpl(session_factory)
     ingestion = IngestionServiceImpl(storage, semantics, settings)
 
-    # ---- P1：执行 / 可信 / 呈现 / 编排 / LLM / 任务池 ----
+    # ---- P1：执行 / 可信 / 呈现 / 编排 / LLM / 任务池；P2：洞察 ----
     execution = ExecutionServiceImpl(settings)
+    insight = InsightServiceImpl(settings)
     trust = TrustServiceImpl(session_factory)
     presentation = PresentationServiceImpl()
     event_bus = SessionEventBus()
@@ -76,6 +79,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         session_factory=session_factory,
         storage=storage,
         execution=execution,
+        insight=insight,
         trust=trust,
         presentation=presentation,
         platform=platform,
@@ -109,6 +113,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.platform = platform
     app.state.ingestion = ingestion
     app.state.execution = execution
+    app.state.insight = insight
     app.state.trust = trust
     app.state.presentation = presentation
     app.state.event_bus = event_bus
@@ -148,6 +153,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(auth_routes.router, prefix=prefix)
     app.include_router(dataset_routes.router, prefix=prefix)
     app.include_router(session_routes.router, prefix=prefix)
+    # 分享：API 数据面（/api/share/...）+ 非 /api 的只读视图（/share/{token}）
+    app.include_router(share_routes.api_router, prefix=prefix)
+    app.include_router(share_routes.public_router)
 
     @app.api_route(
         f"{prefix}/{{rest:path}}",

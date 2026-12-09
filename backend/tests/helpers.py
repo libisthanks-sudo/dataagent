@@ -118,3 +118,14 @@ def write_dirty_workbook(
         worksheet.append(["华东", value])
     workbook.save(path)
     return path
+
+
+def write_single_period_workbook(path: Path) -> Path:
+    """只有 1 个历史周期的文件：用于验证「无法做时间异动」的降级结论。"""
+    workbook = Workbook()
+    worksheet = workbook.active
+    worksheet.title = "销售明细"
+    worksheet.append(SALES_HEADER)
+    worksheet.append(["2026-01", "华东", "电商", "产品A", 12500.5, 120, 104.17, 12.5])
+    workbook.save(path)
+    return path

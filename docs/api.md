@@ -47,8 +47,10 @@
 | `PROFILE_FAILED` | 422 | 列画像失败 |
 | `SESSION_NOT_FOUND` | 404 | 会话/计划不存在或无权访问（避免泄露存在性） |
 | `DATASET_NOT_READY` | 409 | 数据集仍在处理或失败，不能开始分析 |
-| `PLAN_INVALID` | 422 | 分析计划未通过校验（`details.errors` 为可纠正的逐条错误：幻觉列名 / 非法枚举 / 类型不匹配） |
+| `PLAN_INVALID` | 422 | 分析计划未通过校验（`details.errors` 为可纠正的逐条错误：幻觉列名 / 非法枚举 / 类型不匹配 / 周期不足） |
 | `PLAN_FAILED` | 422 | 计划生成失败（LLM 与规则模板均不可用） |
+| `INSUFFICIENT_PERIODS` | 422 | 时间列周期数 < 2，无法做时间异动；计划校验错误码之一，建议改用截面分布分析 |
+| `EXPORT_EMPTY` | 409 | 会话尚无可导出的分析结果 |
 | `INTERNAL_ERROR` | 500 | 服务器内部错误 |
 
 ### 1.3 枚举
@@ -403,17 +405,25 @@ event: step_started
 data: {"step_id":"step_1","summary":"筛选「月份」= 2026-04"}
 
 event: result
-data: {"step_id":"step_2","columns":["渠道","收入_sum"],"rows":[["电商",10100.0]],"total_rows":2,"truncated":false}
+data: {"step_id":"step_2","step_type":"group_agg","columns":["渠道","收入_sum"],"rows":[["电商",10100.0]],"total_rows":2,"truncated":false}
 
 event: charts
-data: {"step_id":"step_2","chart":{"type":"bar","option":{…ECharts option…}}}
+data: {"step_id":"step_4","chart":{"type":"waterfall","option":{…ECharts option…}},"insights":{…}}
 
 event: done
-data: {"plan_id":"p1…","job_id":"j1…","status":"succeeded","notes":[]}
+data: {"plan_id":"p1…","job_id":"j1…","status":"succeeded","notes":[],"insights":{…},"suggestions":["按渠道拆解收入的变化"]}
 ```
 
 `done.status`：`succeeded` / `partial`（部分步骤降级）/ `failed` / `timeout` / `cancelled`。
 单步骤超时（默认 30s）会中止该步，推送已完成步骤的结果 + `error` 与 `done`（`partial`），绝不无限制等待。
+
+P2 增补字段（只增不改，旧客户端可忽略）：
+
+- `result.step_type`：步骤类型；`attribute` 时前端将表格呈现为「证据表」。
+- `charts.chart.type` 新增 `waterfall`（贡献瀑布图，正/负贡献 + 合计）。
+- `done.insights`：结构化洞察结论
+  `{"anomaly": {…}, "attribution": {…dimension_ranking / contributors / notes…}, "suggestions": [...]}`；
+  `done.suggestions`：建议的下钻问题文本列表（可直接作为下一条用户消息发送）。
 
 ### 4.6 推导轨迹 ✅
 
@@ -446,17 +456,71 @@ data: {"plan_id":"p1…","job_id":"j1…","status":"succeeded","notes":[]}
 
 轨迹持久化计划 JSON + 编译 SQL + 数据集版本 + 摘要 + 耗时；聚合类步骤保留结果摘要（≤50 行 × ≤10 列），filter/sort 等只保留行数。
 
-### 4.7 导出（🔒 P2 实现）
+### 4.7 导出 ✅（P2 实现）
 
 `POST /api/sessions/{session_id}/export`：`{ "format": "xlsx" | "png", "step_id": "step_2" }` → 文件流（`Content-Disposition: attachment`）。
 
-### 4.8 分享（🔒 P2 实现）
+- `xlsx`：会话内全部可导出分析步骤各一个 Sheet（说明页 + 证据表）；`step_id` 指定时只导出该步；
+- `png`：服务端按 ECharts option 渲染图表（归因结果为贡献瀑布图）；
+- 无结果时 `409 EXPORT_EMPTY`。实现记录到审计（`session.export`）。
 
-`POST /api/sessions/{session_id}/share` → `201 { "token": "sh_…", "url": "/share/sh_…" }`
+### 4.8 分享 ✅（P2 实现）
 
-### 4.9 只读回放（🔒 P2 实现）
+`POST /api/sessions/{session_id}/share` → `201 { "token": "sh_…", "url": "/share/sh_…", "created_at": "…", "dataset_version": 1 }`
 
-`GET /share/{token}`（非 `/api` 前缀）→ 只读回放视图（轨迹 + 已存结果，使用锁定快照重执行，结果确定可复现）。
+库中只存 token 的 SHA-256 摘要；分享视图固定会话创建时锁定的 `dataset_version`。
+
+### 4.9 只读回放 ✅（P2 实现）
+
+`GET /share/{token}`（非 `/api` 前缀）→ 只读回放视图。有前端构建产物时返回 SPA（前端渲染）；
+否则直接返回与 `GET /api/share/{token}` 相同的数据面：
+
+```json
+{
+  "token": "sh_…",
+  "dataset": { "name": "…", "version": 1, "row_count": 120000 },
+  "session": { "title": "华东销售分析", "created_at": "…" },
+  "messages": [{ "role": "user", "content": "…" }],
+  "plans": [{ "id": "p1…", "intent": "attribution", "steps": [{ "id": "s1", "type": "anomaly_detect", "summary": "…" }] }],
+  "trace": [{ "step_id": "s1", "sql": "…", "output_summary": { "rows": [] }, "status": "succeeded" }],
+  "charts": [{ "step_id": "s4", "chart": { "type": "waterfall", "option": {} } }],
+  "replay": {
+    "available": true,
+    "verified": true,
+    "plan_id": "p1…",
+    "results": [{ "step_id": "s4", "step_type": "attribute", "columns": ["…"], "rows": [], "status": "succeeded" }],
+    "charts": []
+  }
+}
+```
+
+回放使用已存计划对锁定的 Parquet 快照重执行；`verified=true` 表示全部步骤成功、结果确定可复现。
+分享内容只展示计划、聚合结果与轨迹摘要，不包含 filter/取数步骤的原始数据行。
+
+### 4.10 能力探测与引导式模板 ✅（P2 新增，向后兼容）
+
+`GET /api/sessions/{session_id}/capabilities`
+
+```json
+{ "llm_configured": true, "llm_available": false, "mode": "guided",
+  "retry_after_seconds": 42, "last_error": "upstream timeout" }
+```
+
+`GET /api/sessions/{session_id}/templates` → 上述字段 + `templates`：
+
+```json
+{ "mode": "guided", "llm_available": false,
+  "templates": [
+    { "id": "overview_total", "kind": "query", "title": "收入总览", "question": "收入总计是多少", "description": "…" },
+    { "id": "by_dimension", "kind": "query", "title": "按区域看收入", "question": "各区域的收入", "description": "…" },
+    { "id": "period_compare", "kind": "compare", "title": "最近两期环比", "question": "收入最近两期环比", "description": "…" },
+    { "id": "anomaly_attribution", "kind": "attribution", "title": "异动归因向导", "question": "最近一期收入为什么变化", "description": "…" }
+  ] }
+```
+
+`POST /api/sessions/{session_id}/templates/{template_id}` → `202`，响应同 4.3（额外含 `template_id`）。
+模板直接映射为分析计划，**全链路不经过 LLM**，走确定性编译与执行；洞察类模板仍强制预览一次。
+LLM 恢复后 `capabilities.llm_available` 变为 `true`，前端自动切回对话模式。
 
 ---
 
@@ -473,4 +537,4 @@ data: {"plan_id":"p1…","job_id":"j1…","status":"succeeded","notes":[]}
 | --- | --- | --- |
 | 2026-12-09 | v1.0 | P0 冻结：认证、数据集上传/列表/详情/画像/删除；会话与洞察接口面冻结待实现 |
 | 2026-12-09 | v1.1 | P1 实现会话/消息/确认/SSE/轨迹；新增会话详情与 `PATCH /api/sessions/{id}`（向后兼容新增）；新增错误码 `SESSION_NOT_FOUND` / `DATASET_NOT_READY` / `PLAN_INVALID` / `PLAN_FAILED`；计划步骤新增 `sql` 字段（只增不改） |
-| 2026-12-09 | v1.2 | QA（LIBI-10）：消息/确认响应新增 `stream_from`（SSE 起点，修复多轮对话重放旧 `done` 导致事件流提前关闭）；向后兼容新增 |
+| 2026-12-09 | v1.2 | QA（LIBI-10）：消息/确认响应新增 `stream_from`（SSE 起点，修复多轮对话重放旧 `done` 导致事件流提前关闭）；P2 实现导出/分享/回放；SSE `result` 新增 `step_type`，`charts.type` 新增 `waterfall`，`done` 新增 `insights` / `suggestions`；新增 `GET /api/sessions/{id}/capabilities`、`GET/POST /api/sessions/{id}/templates…`、`GET /api/share/{token}`（向后兼容新增）；新增错误码 `INSUFFICIENT_PERIODS` / `EXPORT_EMPTY` |

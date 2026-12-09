@@ -1,10 +1,15 @@
 import type {
+  Capabilities,
   Dataset,
   DatasetList,
   MessageCreated,
   Profile,
   Session,
   SessionDetail,
+  ShareCreate,
+  SharePayload,
+  TemplateRun,
+  TemplatesPayload,
   TraceItem,
   UploadResult,
   User,
@@ -66,6 +71,55 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
 
   return payload as T;
+}
+
+async function requestDownload(
+  path: string,
+  init: RequestInit,
+): Promise<{ blob: Blob; filename: string }> {
+  const response = await fetch(`${API_BASE}${path}`, {
+    credentials: "include",
+    ...init,
+  });
+  if (!response.ok) {
+    let message = `导出失败（HTTP ${response.status}）`;
+    try {
+      const payload = (await response.json()) as ErrorEnvelope;
+      if (payload.error?.message) {
+        message = payload.error.message;
+      }
+    } catch {
+      // 非 JSON 错误响应：保留默认提示
+    }
+    throw new ApiError(message, response.status, "EXPORT_FAILED");
+  }
+  const disposition = response.headers.get("content-disposition") ?? "";
+  const filename = parseFilename(disposition) || "dataagent-export";
+  return { blob: await response.blob(), filename };
+}
+
+function parseFilename(disposition: string): string | null {
+  const star = /filename\*=UTF-8''([^;]+)/i.exec(disposition);
+  if (star?.[1]) {
+    try {
+      return decodeURIComponent(star[1]);
+    } catch {
+      return star[1];
+    }
+  }
+  const plain = /filename="?([^";]+)"?/i.exec(disposition);
+  return plain?.[1] ?? null;
+}
+
+export function saveBlob(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export const api = {
@@ -136,6 +190,29 @@ export const api = {
     request<{ session_id: string; dataset_version: number; items: TraceItem[] }>(
       `/sessions/${sessionId}/trace`,
     ),
+
+  getCapabilities: (sessionId: string) =>
+    request<Capabilities>(`/sessions/${sessionId}/capabilities`),
+
+  listTemplates: (sessionId: string) =>
+    request<TemplatesPayload>(`/sessions/${sessionId}/templates`),
+
+  runTemplate: (sessionId: string, templateId: string) =>
+    request<TemplateRun>(`/sessions/${sessionId}/templates/${templateId}`, {
+      method: "POST",
+    }),
+
+  exportSession: (sessionId: string, format: "xlsx" | "png", stepId?: string) =>
+    requestDownload(`/sessions/${sessionId}/export`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ format, step_id: stepId ?? null }),
+    }),
+
+  createShare: (sessionId: string) =>
+    request<ShareCreate>(`/sessions/${sessionId}/share`, { method: "POST" }),
+
+  getShare: (token: string) => request<SharePayload>(`/share/${token}`),
 };
 
 /**

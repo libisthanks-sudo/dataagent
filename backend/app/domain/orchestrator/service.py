@@ -13,9 +13,14 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import logging
+import secrets
+import threading
+import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select
@@ -24,6 +29,9 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.config import Settings
 from app.domain.execution.plan import (
     AnalysisPlan,
+    AnomalyDetectStep,
+    AttributeStep,
+    DrilldownStep,
     FilterStep,
     plan_hash,
     plan_preview,
@@ -33,9 +41,11 @@ from app.domain.execution.plan import (
 )
 from app.domain.execution.profile import DatasetProfile, build_dataset_profile
 from app.domain.interfaces import (
+    AttributionResult,
     DatasetArtifact,
     ExecutionService,
     ExecutionStepResult,
+    InsightService,
     LLMProvider,
     PlatformService,
     PresentationService,
@@ -49,6 +59,7 @@ from app.domain.orchestrator.templates import TemplatePlanner
 from app.errors import (
     AppError,
     ConflictError,
+    NotFoundError,
     PlanGenerationError,
     PlanValidationError,
     SessionNotFoundError,
@@ -63,6 +74,7 @@ from app.models.entities import (
     Dataset,
     Job,
     PlanRecord,
+    Share,
 )
 
 logger = logging.getLogger("dataagent.orchestrator")
@@ -86,6 +98,18 @@ _LLM_RESULT_STEP_TYPES = {
     "drilldown",
 }
 
+# 导出时允许出现在工作簿中的结果类型（证据表/分析结论；不含 filter/export 明细）
+_EXPORT_STEP_TYPES = {
+    "group_agg",
+    "compare_period",
+    "anomaly_detect",
+    "attribute",
+    "drilldown",
+    "export",
+}
+
+_SHARE_TOKEN_PREFIX = "sh_"
+
 
 @dataclass(slots=True)
 class _ExecutionContext:
@@ -99,6 +123,7 @@ class _ExecutionContext:
     steps: list[dict[str, Any]]
     cache_key: str
     job_id: str | None
+    profile: DatasetProfile
 
 
 class OrchestratorServiceImpl:
@@ -109,6 +134,7 @@ class OrchestratorServiceImpl:
         session_factory: sessionmaker[Session],
         storage: StorageService,
         execution: ExecutionService,
+        insight: InsightService,
         trust: TrustService,
         presentation: PresentationService,
         platform: PlatformService,
@@ -120,6 +146,7 @@ class OrchestratorServiceImpl:
         self.session_factory = session_factory
         self.storage = storage
         self.execution = execution
+        self.insight = insight
         self.trust = trust
         self.presentation = presentation
         self.platform = platform
@@ -128,6 +155,11 @@ class OrchestratorServiceImpl:
         self.job_manager = job_manager or JobManager()
         self.context_builder = ContextBuilder(settings)
         self.template_planner = TemplatePlanner(settings)
+        # LLM 熔断状态（进程内；状态机不落库，重启后重新探测）
+        self._llm_lock = threading.Lock()
+        self._llm_failures = 0
+        self._llm_open_until = 0.0
+        self._llm_last_error: str | None = None
 
     # ==================================================================
     # 会话
@@ -190,6 +222,279 @@ class OrchestratorServiceImpl:
                 for message in messages
             ]
             return payload
+
+    # ==================================================================
+    # 导出 / 分享 / 回放
+    # ==================================================================
+    def export_session(
+        self,
+        user: UserIdentity,
+        session_id: str,
+        *,
+        export_format: str,
+        step_id: str | None = None,
+    ) -> tuple[Path, str]:
+        """导出会话分析结果：xlsx（多 Sheet 证据表）或 png（图表）。"""
+        with self.session_factory() as db:  # type: Session
+            chat = self._load_session(db, user.id, session_id)
+            dataset = self._load_dataset(db, chat.dataset_id)
+            title = chat.title
+            dataset_name = dataset.name
+            version = chat.dataset_version
+            chat_id = chat.id
+            # 导出 S2 取数步骤时需要重新执行其 SQL 才能拿到完整明细（轨迹只存预览）
+            artifact = self._dataset_artifact(dataset, version)
+
+        trace_items = self.trust.list_trace(chat_id)
+        candidates = [
+            item
+            for item in trace_items
+            if item.get("status") == "succeeded"
+            and item.get("step_type") in _EXPORT_STEP_TYPES
+            and (item.get("output_summary") or {}).get("rows")
+        ]
+        if step_id:
+            candidates = [item for item in candidates if item.get("step_id") == step_id]
+        if not candidates:
+            raise AppError(
+                "没有可导出的分析结果，请先完成一次分析"
+                if not step_id
+                else "指定步骤没有可导出的结果",
+                code="EXPORT_EMPTY",
+                status_code=409,
+            )
+
+        export_dir = self.storage.dataset_dir(f"exports-{chat_id}")
+        if export_format == "xlsx":
+            sheets: list[tuple[str, ExecutionStepResult]] = []
+            for item in candidates:
+                sheets.append(
+                    (
+                        _sheet_label(str(item.get("summary") or "分析结果")),
+                        self._materialize_export_result(item, artifact),
+                    )
+                )
+            filename = _export_filename(title, "xlsx")
+            path = self.presentation.export_workbook(
+                sheets,
+                export_dir / filename,
+                metadata={
+                    "会话": title,
+                    "数据集": dataset_name,
+                    "数据集版本": version,
+                    "导出时间": _now().isoformat().replace("+00:00", "Z"),
+                    "分析步骤数": len(sheets),
+                },
+            )
+        elif export_format == "png":
+            result = self._materialize_export_result(candidates[-1], artifact)
+            chart = self.presentation.to_chart_spec(result)
+            filename = _export_filename(title, "png")
+            path = self.presentation.export_png(chart, export_dir / filename, title=title)
+        else:
+            raise AppError("不支持的导出格式（仅 xlsx / png）", code="BAD_REQUEST", status_code=400)
+
+        self.platform.audit(
+            user_id=user.id,
+            action="session.export",
+            resource_type="session",
+            resource_id=chat_id,
+            summary={
+                "format": export_format,
+                "step_id": step_id or candidates[-1].get("step_id"),
+                "filename": filename,
+            },
+        )
+        return path, filename
+
+    def _materialize_export_result(
+        self, item: dict[str, Any], artifact: DatasetArtifact
+    ) -> ExecutionStepResult:
+        """导出 S2 取数结果：重新执行其 SQL 拿完整明细（轨迹中只有 50 行预览）。"""
+        if item.get("step_type") != "export" or not item.get("sql"):
+            return _result_from_trace(item)
+        results = self.execution.execute(
+            [str(item["sql"])],
+            artifact,
+            step_ids=[str(item.get("step_id") or "export")],
+            step_types=["export"],
+        )
+        if not results or results[0].status != "succeeded":
+            error = results[0].error if results else "取数步骤没有返回结果"
+            raise AppError(f"导出取数失败：{error}", code="EXPORT_FAILED", status_code=500)
+        return results[0]
+
+    def create_share(self, user: UserIdentity, session_id: str) -> dict[str, Any]:
+        """生成只读分享链接（能力 token；库中只存摘要）。"""
+        with self.session_factory() as db:  # type: Session
+            chat = self._load_session(db, user.id, session_id)
+            dataset = self._load_dataset(db, chat.dataset_id)
+            token = _SHARE_TOKEN_PREFIX + secrets.token_urlsafe(24)
+            share = Share(
+                session_id=chat.id,
+                dataset_id=dataset.id,
+                dataset_version=chat.dataset_version,
+                token_hash=_hash_share_token(token),
+                created_by=user.id,
+            )
+            db.add(share)
+            db.commit()
+            db.refresh(share)
+            created_at = _utc_iso(share.created_at)
+            chat_id = chat.id
+            locked_version = chat.dataset_version
+
+        self.platform.audit(
+            user_id=user.id,
+            action="session.share",
+            resource_type="session",
+            resource_id=chat_id,
+            summary={"dataset_id": dataset.id, "dataset_version": locked_version},
+        )
+        return {
+            "token": token,
+            "url": f"/share/{token}",
+            "created_at": created_at,
+            "dataset_version": locked_version,
+        }
+
+    def share_payload(self, token: str) -> dict[str, Any]:
+        """公开只读回放视图：轨迹 + 已存结果 + 对锁定快照的确定性重执行。"""
+        with self.session_factory() as db:  # type: Session
+            share = db.scalar(select(Share).where(Share.token_hash == _hash_share_token(token)))
+            if share is None:
+                raise NotFoundError("分享链接不存在或已失效")
+            chat = db.get(ChatSession, share.session_id)
+            dataset = db.get(Dataset, share.dataset_id)
+            if chat is None or dataset is None:
+                raise NotFoundError("分享的数据集已被删除")
+            messages = db.scalars(
+                select(ChatMessage)
+                .where(ChatMessage.session_id == chat.id)
+                .order_by(ChatMessage.created_at, ChatMessage.id)
+            ).all()
+            plans = db.scalars(
+                select(PlanRecord)
+                .where(PlanRecord.session_id == chat.id)
+                .order_by(PlanRecord.created_at, PlanRecord.id)
+            ).all()
+            payload: dict[str, Any] = {
+                "token": token,
+                "created_at": _utc_iso(share.created_at),
+                "dataset": {
+                    "id": dataset.id,
+                    "name": dataset.name,
+                    "version": share.dataset_version,
+                    "row_count": dataset.row_count,
+                    "table_count": dataset.table_count,
+                },
+                "session": {
+                    "id": chat.id,
+                    "title": chat.title,
+                    "created_at": _utc_iso(chat.created_at),
+                    "dataset_version": share.dataset_version,
+                },
+                "messages": [
+                    {
+                        "id": message.id,
+                        "role": message.role,
+                        "content": message.content,
+                        "created_at": _utc_iso(message.created_at),
+                    }
+                    for message in messages
+                ],
+                "plans": [
+                    {
+                        "id": plan.id,
+                        "intent": plan.intent,
+                        "status": plan.status,
+                        "created_at": _utc_iso(plan.created_at),
+                        **plan_preview_from_data(plan.plan or {}),
+                    }
+                    for plan in plans
+                ],
+            }
+            # 必须在会话内构建工件：Dataset.tables 是懒加载关系
+            artifact = self._dataset_artifact(dataset, share.dataset_version)
+            session_id = chat.id
+
+        trace_items = self.trust.list_trace(session_id)
+        charts: list[dict[str, Any]] = []
+        for item in trace_items:
+            if item.get("step_type") not in _RESULT_STEP_TYPES:
+                continue
+            if not (item.get("output_summary") or {}).get("rows"):
+                continue
+            result = _result_from_trace(item)
+            charts.append(
+                {"step_id": result.step_id, "chart": self.presentation.to_chart_spec(result)}
+            )
+        payload["trace"] = trace_items
+        payload["charts"] = charts
+        payload["replay"] = self._replay_latest_plan(session_id, artifact)
+        return payload
+
+    def _replay_latest_plan(self, session_id: str, artifact: DatasetArtifact) -> dict[str, Any]:
+        with self.session_factory() as db:  # type: Session
+            plan_record = db.scalar(
+                select(PlanRecord)
+                .where(PlanRecord.session_id == session_id, PlanRecord.status == "succeeded")
+                .order_by(PlanRecord.created_at.desc(), PlanRecord.id.desc())
+                .limit(1)
+            )
+            plan_data = dict(plan_record.plan or {}) if plan_record is not None else None
+            plan_id = plan_record.id if plan_record is not None else None
+            sqls = list(plan_record.compiled_sql or []) if plan_record is not None else []
+            if plan_record is None:
+                return {"available": False, "verified": False, "results": [], "charts": []}
+        try:
+            plan = parse_plan_for_user(plan_data)
+            results = self.execution.execute(
+                sqls,
+                artifact,
+                step_ids=[step.id for step in plan.steps],
+                step_types=[step.type for step in plan.steps],
+            )
+        except Exception as exc:  # pragma: no cover - 分享页对执行失败给出明确说明
+            logger.warning("分享回放失败 session=%s：%s", session_id, _brief(exc))
+            return {
+                "available": True,
+                "verified": False,
+                "plan_id": plan_id,
+                "error": _brief(exc),
+                "results": [],
+                "charts": [],
+            }
+        result_payloads: list[dict[str, Any]] = []
+        charts: list[dict[str, Any]] = []
+        for result in results:
+            visible_rows = result.rows if result.step_type in _RESULT_STEP_TYPES else []
+            result_payloads.append(
+                {
+                    "step_id": result.step_id,
+                    "step_type": result.step_type,
+                    "columns": result.columns,
+                    "rows": visible_rows,
+                    "row_count": result.row_count,
+                    "truncated": result.truncated,
+                    "status": result.status,
+                    "duration_ms": result.duration_ms,
+                }
+            )
+            if visible_rows:
+                charts.append(
+                    {
+                        "step_id": result.step_id,
+                        "chart": self.presentation.to_chart_spec(result),
+                    }
+                )
+        return {
+            "available": True,
+            "verified": bool(results) and all(item.status == "succeeded" for item in results),
+            "plan_id": plan_id,
+            "results": result_payloads,
+            "charts": charts,
+        }
 
     # ==================================================================
     # 用户消息 → 计划（预览确认 / 直接执行）
@@ -383,11 +688,14 @@ class OrchestratorServiceImpl:
             self._finish_failure(plan_id, job_id, session_id, question, plan, str(exc), results=[])
             return
 
+        insights = self._build_insights(context.plan, results, context.profile)
         failed = [result for result in results if result.status in {"failed", "timeout"}]
         if failed:
-            self._finish_partial(plan_id, job_id, session_id, question, plan, results, failed)
+            self._finish_partial(
+                plan_id, job_id, session_id, question, plan, results, failed, insights
+            )
             return
-        self._finish_success(plan_id, job_id, session_id, question, plan, results)
+        self._finish_success(plan_id, job_id, session_id, question, plan, results, insights)
 
     # ------------------------------------------------------------------
     def _prepare_execution(self, plan_id: str, job_id: str | None) -> _ExecutionContext | None:
@@ -417,6 +725,7 @@ class OrchestratorServiceImpl:
             self._update_job(db, job_id, "running")
             try:
                 profile_dict = self._profile_context(db, dataset, chat.dataset_version)
+                profile = build_dataset_profile(profile_dict)
                 artifact = self._dataset_artifact(dataset, chat.dataset_version)
                 sqls = list(plan_record.compiled_sql or [])
                 if not sqls:
@@ -441,6 +750,7 @@ class OrchestratorServiceImpl:
                 steps=step_payloads,
                 cache_key=cache_key,
                 job_id=job_id,
+                profile=profile,
             )
 
     def _replay_cached(
@@ -530,11 +840,20 @@ class OrchestratorServiceImpl:
         # 避免把原始数据行推给客户端与轨迹（架构文档 2.6 的同一原则）。
         if result.rows and result.step_type in _RESULT_STEP_TYPES:
             display = _with_share(question, result)
+            if result.step_type == "export":
+                # S2 取数可到 export_max_rows；SSE 只推前 50 行预览，完整文件走导出接口
+                display = dataclasses.replace(
+                    display,
+                    rows=display.rows[: self.settings.result_max_rows],
+                    columns=display.columns[: self.settings.result_max_columns],
+                    truncated=True,
+                )
             self.event_bus.publish(
                 session_id,
                 "result",
                 {
                     "step_id": display.step_id,
+                    "step_type": display.step_type,
                     "columns": display.columns,
                     "rows": [
                         [row.get(column) for column in display.columns] for row in display.rows
@@ -561,11 +880,19 @@ class OrchestratorServiceImpl:
                 chat = db.get(ChatSession, session_id)
                 if chat is not None:
                     version = chat.dataset_version
-            trace_result = (
-                result
-                if result.step_type in _RESULT_STEP_TYPES
-                else dataclasses.replace(result, rows=[])
-            )
+            if result.step_type in _RESULT_STEP_TYPES:
+                # S2 取数可能到 export_max_rows：轨迹只存预览摘要，避免 DB JSON 膨胀
+                trace_result = (
+                    dataclasses.replace(
+                        result,
+                        rows=result.rows[: self.settings.result_max_rows],
+                        truncated=True,
+                    )
+                    if result.step_type == "export"
+                    else result
+                )
+            else:
+                trace_result = dataclasses.replace(result, rows=[])
             self.trust.record_step(
                 session_id=session_id,
                 plan_id=plan_id,
@@ -589,18 +916,22 @@ class OrchestratorServiceImpl:
         question: str,
         plan: AnalysisPlan,
         results: list[ExecutionStepResult],
+        insights: dict[str, Any] | None = None,
     ) -> None:
+        insight_payload = insights or {}
         final = next((result for result in reversed(results) if result.status == "succeeded"), None)
         chart = self.presentation.to_chart_spec(final) if final is not None and final.rows else None
         if chart is not None and final is not None:
             self.event_bus.publish(
                 session_id,
                 "charts",
-                {"step_id": final.step_id, "chart": chart},
+                {"step_id": final.step_id, "chart": chart, "insights": insight_payload},
             )
 
         notes: list[str] = []
         answer = self._compose_answer(question, plan, results, notes)
+        answer = _append_plan_degradation(answer, plan)
+        answer = _append_insight_summary(answer, insight_payload)
 
         with self.session_factory() as db:  # type: Session
             plan_record = db.get(PlanRecord, plan_id)
@@ -630,6 +961,8 @@ class OrchestratorServiceImpl:
                 "job_id": job_id,
                 "status": "succeeded",
                 "notes": notes,
+                "insights": insight_payload,
+                "suggestions": list(insight_payload.get("suggestions") or []),
             },
         )
 
@@ -642,6 +975,7 @@ class OrchestratorServiceImpl:
         plan: AnalysisPlan,
         results: list[ExecutionStepResult],
         failed: list[ExecutionStepResult],
+        insights: dict[str, Any] | None = None,
     ) -> None:
         timed_out = any(result.status == "timeout" for result in failed)
         notes = [result.error for result in failed if result.error]
@@ -652,8 +986,11 @@ class OrchestratorServiceImpl:
         )
         notes.append(degraded_note)
         succeeded = [result for result in results if result.status == "succeeded"]
+        insight_payload = insights or {}
         if succeeded:
             answer = self._compose_answer(question, plan, succeeded, notes)
+            answer = _append_plan_degradation(answer, plan)
+            answer = _append_insight_summary(answer, insight_payload)
             answer += f"\n\n> {degraded_note}"
         else:
             answer = "分析未能完成：" + "；".join(notes)
@@ -690,6 +1027,8 @@ class OrchestratorServiceImpl:
                 "job_id": job_id,
                 "status": "partial" if succeeded else ("timeout" if timed_out else "failed"),
                 "notes": notes,
+                "insights": insight_payload,
+                "suggestions": list(insight_payload.get("suggestions") or []),
             },
         )
 
@@ -739,28 +1078,49 @@ class OrchestratorServiceImpl:
         filters: list[dict[str, Any]],
     ) -> tuple[AnalysisPlan, bool, list[str]]:
         notes: list[str] = []
-        if self.llm is not None:
+        llm_configured = self.llm is not None
+        if llm_configured and self._llm_available():
             try:
                 plan = self._llm_plan(question, profile, profile_dict, history, filters)
+                self._mark_llm_success()
                 return plan, False, notes
             except (LLMError, PlanValidationError, PlanGenerationError) as exc:
                 logger.warning("LLM 计划生成失败，降级模板：%s", _brief(exc))
+                self._mark_llm_failure(exc)
                 notes.append("LLM 计划生成不可用，已切换到规则模板：" + _brief(exc))
-                try:
-                    template = self.template_planner.build(question, profile, filters)
-                    self.execution.validate(plan_to_dict(template.plan), profile_dict)
-                    notes.extend(template.notes)
-                    return template.plan, True, notes
-                except PlanValidationError as template_exc:
-                    raise PlanGenerationError(
-                        f"计划生成与模板降级均失败：{_brief(template_exc)}"
-                    ) from template_exc
-                except PlanGenerationError:
-                    raise
-        template = self.template_planner.build(question, profile, filters)
-        self.execution.validate(plan_to_dict(template.plan), profile_dict)
+                return self._template_plan(
+                    question, profile, profile_dict, filters, notes, degraded=True
+                )
+        if llm_configured:
+            notes.append("LLM 连续失败，已进入引导式降级；恢复后会自动切回对话模式。")
+            return self._template_plan(
+                question, profile, profile_dict, filters, notes, degraded=True
+            )
+        return self._template_plan(question, profile, profile_dict, filters, notes, degraded=False)
+
+    def _template_plan(
+        self,
+        question: str,
+        profile: DatasetProfile,
+        profile_dict: dict[str, Any],
+        filters: list[dict[str, Any]],
+        notes: list[str],
+        *,
+        degraded: bool,
+    ) -> tuple[AnalysisPlan, bool, list[str]]:
+        try:
+            template = self.template_planner.build(question, profile, filters)
+            self.execution.validate(plan_to_dict(template.plan), profile_dict)
+        except PlanValidationError as template_exc:
+            raise PlanGenerationError(
+                f"计划生成与模板降级均失败：{_brief(template_exc)}"
+            ) from template_exc
         notes.extend(template.notes)
-        return template.plan, False, notes
+        if template.degraded_reason:
+            degraded = True
+            if template.degraded_reason not in notes:
+                notes.append(template.degraded_reason)
+        return template.plan, degraded, notes
 
     def _llm_plan(
         self,
@@ -803,6 +1163,153 @@ class OrchestratorServiceImpl:
                 repair_note = _validation_feedback(exc)
 
     # ==================================================================
+    # 引导式模板与 LLM 健康状态
+    # ==================================================================
+    def llm_status(self) -> dict[str, Any]:
+        """当前 LLM 可用性（引导式降级模式由前端据此切换）。"""
+        now = time.monotonic()
+        with self._llm_lock:
+            retry_after = max(0, round(self._llm_open_until - now))
+            available = self.llm is not None and retry_after == 0
+            return {
+                "llm_configured": self.llm is not None,
+                "llm_available": available,
+                "mode": "assistant" if available else "guided",
+                "retry_after_seconds": retry_after,
+                "last_error": self._llm_last_error if not available else None,
+            }
+
+    def _llm_available(self) -> bool:
+        return bool(self.llm_status()["llm_available"])
+
+    def _mark_llm_success(self) -> None:
+        with self._llm_lock:
+            self._llm_failures = 0
+            self._llm_open_until = 0.0
+            self._llm_last_error = None
+
+    def _mark_llm_failure(self, exc: Exception) -> None:
+        with self._llm_lock:
+            self._llm_failures += 1
+            self._llm_last_error = _brief(exc)
+            if self._llm_failures >= max(1, self.settings.llm_circuit_failures):
+                self._llm_open_until = time.monotonic() + self.settings.llm_circuit_cooldown_seconds
+                logger.warning(
+                    "LLM 连续失败 %s 次，熔断 %ss：%s",
+                    self._llm_failures,
+                    self.settings.llm_circuit_cooldown_seconds,
+                    self._llm_last_error,
+                )
+
+    def capabilities(self, user: UserIdentity, session_id: str) -> dict[str, Any]:
+        with self.session_factory() as db:  # type: Session
+            self._load_session(db, user.id, session_id)
+        return self.llm_status()
+
+    def list_templates(self, user: UserIdentity, session_id: str) -> dict[str, Any]:
+        with self.session_factory() as db:  # type: Session
+            chat = self._load_session(db, user.id, session_id)
+            dataset = self._load_dataset(db, chat.dataset_id)
+            profile = build_dataset_profile(
+                self._profile_context(db, dataset, chat.dataset_version)
+            )
+        templates = self.template_planner.guided_templates(profile)
+        status = self.llm_status()
+        return {
+            **status,
+            "templates": [template.to_dict() for template in templates],
+        }
+
+    def run_template(self, user: UserIdentity, session_id: str, template_id: str) -> dict[str, Any]:
+        """显式执行引导式模板：完全绕过 LLM，结果确定可复现。"""
+        with self.session_factory() as db:  # type: Session
+            chat = self._load_session(db, user.id, session_id)
+            dataset = self._load_dataset(db, chat.dataset_id)
+            profile_dict = self._profile_context(db, dataset, chat.dataset_version)
+            profile = build_dataset_profile(profile_dict)
+            template = next(
+                (
+                    item
+                    for item in self.template_planner.guided_templates(profile)
+                    if item.id == template_id
+                ),
+                None,
+            )
+            if template is None:
+                raise PlanGenerationError(f"未知的引导式模板：{template_id}")
+
+            template_result = self.template_planner.build_guided(
+                template_id, profile, list(chat.filters or [])
+            )
+            plan_data = plan_to_dict(template_result.plan)
+            compiled = self.execution.compile(plan_data, profile_dict)
+            user_message = ChatMessage(session_id=chat.id, role="user", content=template.question)
+            db.add(user_message)
+            db.flush()
+            plan_record = PlanRecord(
+                session_id=chat.id,
+                message_id=user_message.id,
+                intent=template_result.plan.intent,
+                status="pending_confirmation",
+                plan=plan_data,
+                compiled_sql=compiled,
+            )
+            db.add(plan_record)
+            db.flush()
+            preview = self.trust.preview_policy(chat.id, plan_data)
+            plan_record.status = "pending_confirmation" if preview else "confirmed"
+            notes = list(template_result.notes)
+            job_id: str | None = None
+            preview_payload = None
+            if preview:
+                db.add(
+                    ChatMessage(
+                        session_id=chat.id,
+                        role="assistant",
+                        content="已生成分析计划，请确认后执行。",
+                        plan_id=plan_record.id,
+                    )
+                )
+                preview_payload = {
+                    "id": plan_record.id,
+                    "status": "pending_confirmation",
+                    "degraded": True,
+                    "notes": notes,
+                    **plan_preview(template_result.plan, compiled),
+                }
+            else:
+                job = self._create_job(db, chat, plan_record)
+                job_id = job.id
+            db.commit()
+            message_id = user_message.id
+            plan_id = plan_record.id
+            chat_id = chat.id
+
+        self.event_bus.publish(
+            chat_id,
+            "plan_ready",
+            {
+                "id": plan_id,
+                "status": "pending_confirmation" if preview else "confirmed",
+                "message_id": message_id,
+                "degraded": True,
+                "template_id": template_id,
+                "notes": notes,
+                **plan_preview(template_result.plan, compiled),
+            },
+        )
+        if not preview:
+            self._submit(plan_id, job_id)
+        return {
+            "message_id": message_id,
+            "plan": preview_payload,
+            "job_id": job_id,
+            "degraded": True,
+            "notes": notes,
+            "template_id": template_id,
+        }
+
+    # ==================================================================
     # 结论合成
     # ==================================================================
     def _compose_answer(
@@ -820,7 +1327,7 @@ class OrchestratorServiceImpl:
             and result.rows
             and result.step_type in _LLM_RESULT_STEP_TYPES
         ]
-        if self.llm is not None and usable:
+        if self.llm is not None and usable and self._llm_available():
             try:
                 messages = self.context_builder.answer_messages(
                     question=question,
@@ -835,12 +1342,60 @@ class OrchestratorServiceImpl:
                         "output_tokens": self.settings.llm_output_token_budget,
                     },
                 )
+                self._mark_llm_success()
                 if text and text.strip():
                     return text.strip()
             except LLMError as exc:
                 logger.warning("LLM 结论合成失败，使用规则摘要：%s", _brief(exc))
+                self._mark_llm_failure(exc)
                 notes.append("LLM 回答合成失败，已使用规则摘要")
         return self._template_answer(question, plan, usable)
+
+    def _build_insights(
+        self,
+        plan: AnalysisPlan,
+        results: list[ExecutionStepResult],
+        profile: DatasetProfile,
+    ) -> dict[str, Any]:
+        """执行后计算异动显著性 / 贡献度排名 / 下钻建议（P2 洞察锚点）。"""
+        succeeded = {
+            result.step_id: result
+            for result in results
+            if result.status == "succeeded" and result.rows
+        }
+        table, _ = profile.resolve_table(plan.table)
+        insights: dict[str, Any] = {}
+        attribution: AttributionResult | None = None
+        for step in plan.steps:
+            result = succeeded.get(step.id)
+            if result is None:
+                continue
+            if isinstance(step, AnomalyDetectStep):
+                column = _column_of(table, step.metric)
+                insights["anomaly"] = self.insight.detect(
+                    result,
+                    period_count=_period_count_of(column),
+                    method=step.method,
+                    threshold=step.threshold,
+                )
+            elif isinstance(step, AttributeStep):
+                column = _column_of(table, step.metric)
+                attribution = self.insight.attribute(
+                    result,
+                    metric=step.metric,
+                    metric_kind=column.metric_kind if column is not None else "summable",
+                    period_count=_period_count_of(column),
+                    current=step.current,
+                    previous=step.previous,
+                    top_k=step.top_k,
+                )
+                insights["attribution"] = attribution.to_dict()
+        if attribution is not None:
+            dimensions = self.insight.suggest_drilldown(attribution)
+            insights["suggestions"] = [
+                f"按{dimension}拆解{attribution.metric}的变化" for dimension in dimensions
+            ]
+        return insights
 
     def _template_answer(
         self, question: str, plan: AnalysisPlan, results: list[ExecutionStepResult]
@@ -1132,23 +1687,29 @@ def _merge_filters(chat: ChatSession, plan: AnalysisPlan) -> None:
     ]
     merged = list(chat.filters or [])
     for step in plan.steps:
-        if not isinstance(step, FilterStep):
+        if isinstance(step, FilterStep):
+            conditions = [step.condition]
+        elif isinstance(step, DrilldownStep):
+            # 下钻步骤自身的 filter 也进入会话 filter 栈，供后续轮次继承
+            conditions = list(step.filters)
+        else:
             continue
-        key = (
-            step.condition.column,
-            step.condition.op,
-            json.dumps(step.condition.value, ensure_ascii=False),
-        )
-        if key in existing:
-            continue
-        existing.append(key)
-        merged.append(
-            {
-                "column": step.condition.column,
-                "op": step.condition.op,
-                "value": step.condition.value,
-            }
-        )
+        for condition in conditions:
+            key = (
+                condition.column,
+                condition.op,
+                json.dumps(condition.value, ensure_ascii=False),
+            )
+            if key in existing:
+                continue
+            existing.append(key)
+            merged.append(
+                {
+                    "column": condition.column,
+                    "op": condition.op,
+                    "value": condition.value,
+                }
+            )
     chat.filters = merged
 
 
@@ -1283,6 +1844,124 @@ def _describe_attribute(columns: list[str], rows: list[dict[str, Any]]) -> str:
             parts.append(f"{item.get('member')} {sign}{_format_number(delta)}{contribution_text}")
         lines.append(f"「{dimension}」：" + "；".join(parts))
     return "贡献度分解（按变化绝对额排序）：" + "。".join(lines) + "。"
+
+
+# ---------------------------------------------------------------------------
+# 导出 / 分享工具
+# ---------------------------------------------------------------------------
+
+
+def _hash_share_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _sheet_label(title: str) -> str:
+    return (title or "分析结果").strip()[:60] or "分析结果"
+
+
+def _export_filename(title: str, extension: str) -> str:
+    slug = "".join(ch for ch in str(title or "") if ch.isalnum() or ch in "-_")
+    slug = (slug or "dataagent")[:40]
+    stamp = _now().strftime("%Y%m%d-%H%M%S")
+    return f"dataagent-{slug}-{stamp}.{extension}"
+
+
+def _result_from_trace(item: dict[str, Any]) -> ExecutionStepResult:
+    """把轨迹条目还原为执行结果（轨迹只存聚合结果摘要，不存原始数据行）。"""
+    output = item.get("output_summary") or {}
+    return ExecutionStepResult(
+        step_id=str(item.get("step_id") or ""),
+        sql=str(item.get("sql") or ""),
+        rows=list(output.get("rows") or []),
+        row_count=int(item.get("row_count") or 0),
+        truncated=bool(output.get("truncated")),
+        duration_ms=int(item.get("duration_ms") or 0),
+        columns=list(output.get("columns") or []),
+        status=str(item.get("status") or "succeeded"),
+        error=item.get("error"),
+        step_type=str(item.get("step_type") or ""),
+    )
+
+
+def plan_preview_from_data(data: dict[str, Any]) -> dict[str, Any]:
+    """从已存计划 JSON 生成分享页的只读步骤摘要（不重新编译）。"""
+    try:
+        plan = parse_plan_for_user(data)
+    except Exception:
+        steps = data.get("steps") if isinstance(data, dict) else None
+        return {
+            "table": data.get("table") if isinstance(data, dict) else None,
+            "intent": data.get("intent") if isinstance(data, dict) else "query",
+            "rationale": data.get("rationale") if isinstance(data, dict) else None,
+            "steps": [
+                {
+                    "id": step.get("id"),
+                    "type": step.get("type"),
+                    "summary": step.get("summary") or step.get("type"),
+                }
+                for step in (steps or [])
+                if isinstance(step, dict)
+            ],
+        }
+    return plan_preview(plan)
+
+
+def _column_of(table: Any, name: str) -> Any | None:
+    if table is None:
+        return None
+    column, _ = table.resolve_column(name)
+    return column
+
+
+def _period_count_of(column: Any | None) -> int:
+    if column is None:
+        return 0
+    try:
+        return int(column.temporal.get("period_count") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _append_plan_degradation(answer: str, plan: AnalysisPlan) -> str:
+    """把计划层面的降级说明写进最终结论（<2 周期 → 截面分析）。"""
+    rationale = str(plan.rationale or "")
+    if "截面" not in rationale and "缺少历史周期" not in rationale:
+        return answer
+    note = "该文件缺少历史周期，无法做时间异动，以下为截面分布分析。"
+    if note in answer:
+        return answer
+    return answer.rstrip() + "\n\n> " + note
+
+
+def _append_insight_summary(answer: str, insights: dict[str, Any]) -> str:
+    """在回答后追加确定性的洞察结论（异动双重结论 + 维度重要性排序）。"""
+    if not insights:
+        return answer
+    lines: list[str] = []
+    anomaly = insights.get("anomaly")
+    if isinstance(anomaly, dict) and anomaly.get("conclusion"):
+        lines.append("异动判定：" + str(anomaly["conclusion"]))
+    attribution = insights.get("attribution")
+    if isinstance(attribution, dict):
+        ranking = attribution.get("dimension_ranking") or []
+        if ranking:
+            parts = []
+            for item in ranking[:3]:
+                if not isinstance(item, dict):
+                    continue
+                importance = float(item.get("importance") or 0.0)
+                parts.append(
+                    f"{item.get('dimension')}（集中度 {importance:.0%}，"
+                    f"top 成员 {item.get('top_member')}）"
+                )
+            if parts:
+                lines.append("维度重要性排序：" + " > ".join(parts) + "。")
+        notes = [str(note) for note in (attribution.get("notes") or []) if note]
+        if notes:
+            lines.append("说明：" + "；".join(notes[:3]))
+    if not lines:
+        return answer
+    return answer.rstrip() + "\n\n" + "\n".join(lines)
 
 
 __all__ = ["OrchestratorServiceImpl", "parse_plan_for_user"]
