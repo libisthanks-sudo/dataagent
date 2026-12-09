@@ -53,6 +53,9 @@ class PresentationServiceImpl(PresentationService):
         - 单类别 + 单数值且行数 ≤ 12 时前端可切换饼图（type 提示仍为 bar）。
         """
         if _is_attribution(step_result):
+            # 筛选后周期数 <2 时不存在「变化」，不能把整期值画成贡献瀑布图。
+            if _is_degraded_attribution(step_result):
+                return _cross_section_spec(step_result)
             return _waterfall_spec(step_result)
 
         columns = list(step_result.columns) or (
@@ -277,6 +280,75 @@ def _is_attribution(result: ExecutionStepResult) -> bool:
     }.issubset(columns)
 
 
+def _is_degraded_attribution(result: ExecutionStepResult) -> bool:
+    """归因结果是否只有 1 个（或 0 个已确认）周期。
+
+    编译器在每行输出 ``period_count``（筛选后的实际周期数）；它缺失时
+    （手工构造的旧结果）保持原有瀑布图行为，不做降级推断。
+    """
+    if "period_count" not in result.columns:
+        return False
+    counts: list[int] = []
+    for row in result.rows:
+        value = row.get("period_count")
+        if value is None:
+            continue
+        try:
+            counts.append(int(value))
+        except (TypeError, ValueError):
+            continue
+    return bool(counts) and max(counts) < 2
+
+
+def _cross_section_spec(result: ExecutionStepResult) -> dict[str, Any]:
+    """降级归因的截面柱状图：展示成员本期值，不表达「变化贡献」。"""
+    grouped: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
+    for row in result.rows:
+        dimension = str(row.get("dimension") or "维度")
+        grouped.setdefault(dimension, []).append(dict(row))
+    if not grouped:
+        return {
+            "type": "bar",
+            "option": {"xAxis": {"type": "category", "data": []}, "series": []},
+        }
+
+    def concentration(items: list[dict[str, Any]]) -> float:
+        gross = sum(abs(_as_number(item.get("current_value")) or 0.0) for item in items)
+        if gross <= 0:
+            return 0.0
+        return max(abs(_as_number(item.get("current_value")) or 0.0) for item in items) / gross
+
+    dimension = max(grouped, key=lambda name: concentration(grouped[name]))
+    items = sorted(
+        grouped[dimension],
+        key=lambda item: abs(_as_number(item.get("current_value")) or 0.0),
+        reverse=True,
+    )[:_MAX_WATERFALL_MEMBERS]
+    period_count = max(
+        (
+            int(row.get("period_count"))
+            for row in grouped[dimension]
+            if row.get("period_count") is not None
+        ),
+        default=0,
+    )
+    members = [str(item.get("member") or "—") for item in items]
+    values = [_as_number(item.get("current_value")) for item in items]
+    option: dict[str, Any] = {
+        "title": {
+            "text": f"截面分布 · {dimension}（筛选后仅 {period_count} 个周期，不是变化贡献）",
+            "left": "center",
+            "top": 0,
+        },
+        "tooltip": {"trigger": "axis"},
+        "grid": {"left": 16, "right": 24, "top": 56, "bottom": 16, "containLabel": True},
+        "xAxis": {"type": "category", "data": members, "axisLabel": {"interval": 0}},
+        "yAxis": {"type": "value"},
+        "series": [{"name": "本期值", "type": "bar", "data": values}],
+    }
+    return {"type": "bar", "option": option}
+
+
 def _waterfall_spec(result: ExecutionStepResult) -> dict[str, Any]:
     """贡献瀑布图：按维度重要性选维度，成员按 |Δ| 排序取前 10。"""
     grouped: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
@@ -290,10 +362,12 @@ def _waterfall_spec(result: ExecutionStepResult) -> dict[str, Any]:
         }
 
     def importance(items: list[dict[str, Any]]) -> float:
+        # 「其他」只是尾部成员汇总桶，不参与维度重要性判断（与 insight 一致）。
+        real_members = [item for item in items if str(item.get("member") or "") != "其他"]
         gross = sum(abs(_as_number(item.get("delta")) or 0.0) for item in items)
-        if gross <= 0:
+        if gross <= 0 or not real_members:
             return 0.0
-        top = max(abs(_as_number(item.get("delta")) or 0.0) for item in items)
+        top = max(abs(_as_number(item.get("delta")) or 0.0) for item in real_members)
         return top / gross
 
     dimension = max(grouped, key=lambda name: (importance(grouped[name]), len(grouped[name])))

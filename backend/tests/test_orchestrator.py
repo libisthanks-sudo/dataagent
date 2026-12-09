@@ -494,6 +494,39 @@ def test_multi_turn_metric_context_is_inherited(app, sales_dataset) -> None:
     assert app.state.event_bus.replay(session["id"])[-1]["data"]["status"] == "succeeded"
 
 
+def test_multi_turn_change_question_keeps_metric_context(app, sales_dataset) -> None:
+    """回归高 2 残留：Turn1 订单数 → Turn2「为什么降了」仍按订单数归因。"""
+    orchestrator, user, session = _create_session(app, sales_dataset)
+    first = orchestrator.on_user_message(user, session["id"], "上月各区域订单数")
+    orchestrator.confirm_plan(user, session["id"], first["plan"]["id"], approved=True)
+    with app.state.session_factory() as db:
+        assert db.get(ChatSession, session["id"]).metric_context == "订单数"
+
+    second = orchestrator.on_user_message(user, session["id"], "为什么降了")
+    with app.state.session_factory() as db:
+        record = db.get(PlanRecord, second["plan"]["id"])
+        attribute = next(step for step in record.plan["steps"] if step["type"] == "attribute")
+        assert attribute["metric"] == "订单数"
+    orchestrator.confirm_plan(user, session["id"], second["plan"]["id"], approved=True)
+    assert app.state.event_bus.replay(session["id"])[-1]["data"]["status"] == "succeeded"
+
+
+def test_count_question_after_metric_context_uses_count(app, sales_dataset) -> None:
+    """回归中 1：Turn1 收入 → Turn2「有多少条记录」应按行数回答，而不是收入合计。"""
+    orchestrator, user, session = _create_session(app, sales_dataset)
+    first = orchestrator.on_user_message(user, session["id"], "上月各区域收入")
+    orchestrator.confirm_plan(user, session["id"], first["plan"]["id"], approved=True)
+
+    second = orchestrator.on_user_message(user, session["id"], "上月各区域有多少条记录")
+    with app.state.session_factory() as db:
+        record = db.get(PlanRecord, second["plan"]["id"])
+        group = next(step for step in record.plan["steps"] if step["type"] == "group_agg")
+        assert group["metrics"][0]["function"] == "count"
+        assert group["metrics"][0]["column"] is None
+    orchestrator.confirm_plan(user, session["id"], second["plan"]["id"], approved=True)
+    assert app.state.event_bus.replay(session["id"])[-1]["data"]["status"] == "succeeded"
+
+
 def test_change_question_drops_inherited_time_filter(app, sales_dataset) -> None:
     """回归高 3：「上月各区域收入 → 其中各区域为什么变化」不得继承月份筛选。"""
     orchestrator, user, session = _create_session(app, sales_dataset)

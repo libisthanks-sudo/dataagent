@@ -56,6 +56,9 @@ _COUNT_HINTS = ("多少行", "多少条", "数量", "几条", "计数")
 _LAST_MONTH_HINTS = ("上月", "上个月", "最近一个月", "最近1个月", "最近一期", "上一个周期")
 _THIS_MONTH_HINTS = ("本月", "这个月", "当期")
 _CARRY_HINTS = ("其中", "里面", "里", "继续", "再按", "下钻", "细分", "进一步", "往下")
+# 「内」作为承接词只认紧跟在值/维度后的写法（「渠道B内」「华东内」），
+# 避免把「国内 / 内部 / 内容 / 以内」等普通词误判成多轮追问。
+_INNER_CARRY = re.compile(r"(?<=[0-9A-Za-z])内(?!部|容)")
 _DELTA_HINTS = ("掉", "降", "跌", "涨", "变化", "下滑", "下跌", "增长")
 _TOP_PATTERN = re.compile(r"(?:top|前)\s*(\d{1,3})", re.IGNORECASE)
 _MISSING_PERIODS_NOTE = "该文件缺少历史周期，无法做时间异动，以下为截面分布分析"
@@ -134,7 +137,7 @@ class TemplatePlanner:
         # 1) 多轮追问：已有筛选上下文 + 下钻措辞 → 在已筛选子集上继续分解。
         # 若继承筛选被全部丢弃（只有时间筛选且本轮是「变化」追问），则交给
         # 下方的异动归因分支：在全部历史周期上重新检测异动并做贡献分解。
-        if inherited and self._is_drill_context(text, dimensions, metric):
+        if inherited and self._is_drill_context(text, table, dimensions, metric):
             return self._build_drilldown(
                 text=text,
                 table=table,
@@ -166,15 +169,11 @@ class TemplatePlanner:
                     aggregation="avg",
                     allow_attribution=False,
                 )
-            additive = self._pick_additive_metric(text, table)
-            if additive is None:
-                raise PlanGenerationError(
-                    "数据集中没有可加指标（summable），无法做异动归因；"
-                    "请在问题中指定可加指标（如金额/数量）"
-                )
+            # 未点名指标时，metric 已经继承会话上下文（或由本轮文本识别）；
+            # 不得再回落到「第一个可加指标」，否则会静默换掉上一轮的分析指标。
             return self._build_insight(
                 table=table,
-                metric=additive,
+                metric=metric,
                 time_column=time_column,
                 dimensions=dimensions,
                 steps=steps,
@@ -218,7 +217,9 @@ class TemplatePlanner:
             )
 
         # 4) 问数 S1：相对时间筛选 → 分组聚合 → 排序
-        if time_column is not None and metric is not None:
+        # 计数类问题（metric 为 None）同样要保留「上月」等相对时间筛选，
+        # 否则统计的是全部历史行数。
+        if time_column is not None:
             period_value = self._relative_period(text, time_column)
             if period_value is not None:
                 steps.append(
@@ -687,7 +688,11 @@ class TemplatePlanner:
         if scored:
             scored.sort(key=lambda item: (-item[0], item[1].metric_kind != "summable"))
             return scored[0][1]
-        # 没点名指标：继承会话上一轮的分析指标（多轮追问不得静默换指标）
+        # 没点名指标：计数类问题优先按行数回答，不受会话继承指标影响
+        # （「上月各区域有多少条记录」不能被改写成 sum(收入)）。
+        if any(hint in text for hint in _COUNT_HINTS):
+            return None
+        # 继承会话上一轮的分析指标（多轮追问不得静默换指标）
         if metric_context:
             column, _ = table.resolve_column(metric_context)
             if column is not None and column.semantic_type == "metric":
@@ -696,21 +701,7 @@ class TemplatePlanner:
         summable = [column for column in candidates if column.metric_kind == "summable"]
         if len(summable) == 1:
             return summable[0]
-        if len(candidates) == 1:
-            return candidates[0]
-        # 有多个指标且未点名：如果问题是计数类，交给 count
-        return candidates[0] if not any(hint in text for hint in _COUNT_HINTS) else None
-
-    def _pick_additive_metric(self, text: str, table: TableInfo) -> ColumnInfo | None:
-        additive = [
-            column
-            for column in self._metric_columns(table)
-            if column.metric_kind == "summable" and column.is_numeric
-        ]
-        if not additive:
-            return None
-        mentioned = [column for column in additive if _mentioned(text, column)]
-        return mentioned[0] if mentioned else additive[0]
+        return candidates[0]
 
     @staticmethod
     def _pick_time_column(table: TableInfo) -> ColumnInfo | None:
@@ -774,7 +765,7 @@ class TemplatePlanner:
         text: str,
         notes: list[str] | None = None,
     ) -> list[FilterCondition]:
-        if not any(hint in text for hint in _CARRY_HINTS):
+        if not _has_carry_hint(text, table):
             return []
         change_question = _is_change_question(text)
         all_filters = self._stack_filters(filters, table)
@@ -847,10 +838,11 @@ class TemplatePlanner:
     @staticmethod
     def _is_drill_context(
         text: str,
+        table: TableInfo,
         dimensions: list[ColumnInfo],
         metric: ColumnInfo | None,
     ) -> bool:
-        if any(hint in text for hint in _CARRY_HINTS):
+        if _has_carry_hint(text, table):
             return True
         # 没点名指标、但点名了维度（如「渠道B里什么产品掉的」）也视为追问
         return metric is None and bool(dimensions)
@@ -864,6 +856,43 @@ class TemplatePlanner:
 def _is_change_question(text: str) -> bool:
     """是否为「变化/为什么」类问题（含口语化的「掉的/降的」）。"""
     return any(hint in text for hint in (*_INSIGHT_HINTS, *_DELTA_HINTS))
+
+
+def _has_carry_hint(text: str, table: TableInfo | None = None) -> bool:
+    """是否包含多轮承接措辞。
+
+    「内」只在紧跟在枚举值/维度之后时才算承接（「渠道B内」「华东内」），
+    不能用一个裸「内」去匹配「国内 / 内部 / 内容 / 以内」等普通词。
+    """
+    if any(hint in text for hint in _CARRY_HINTS):
+        return True
+    if table is None:
+        return False
+    if _INNER_CARRY.search(text):
+        return True
+    for match in re.finditer("内", text):
+        # 「国内」「内部」「内容」等普通词不构成承接。
+        if match.start() > 0 and text[match.start() - 1] == "国":
+            continue
+        if match.end() < len(text) and text[match.end()] in "部容":
+            continue
+        prefix = text[: match.start()]
+        for column in table.columns:
+            if not column.is_dimension or column.semantic_type != "categorical":
+                continue
+            tokens = (column.name, *column.synonyms, *(column.enum_values() or []))
+            if any(_ends_with_value_prefix(prefix, token) for token in tokens if len(token) >= 2):
+                return True
+    return False
+
+
+def _ends_with_value_prefix(prefix: str, token: str) -> bool:
+    """``token`` 位于 ``prefix`` 末尾，或其后只隔 0~2 个值字符（如「渠道B」）。"""
+    index = prefix.rfind(token)
+    if index < 0:
+        return False
+    remainder = len(prefix) - (index + len(token))
+    return 0 <= remainder <= 2
 
 
 def _period_count(column: ColumnInfo | None) -> int:

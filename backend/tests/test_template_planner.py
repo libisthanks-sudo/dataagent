@@ -233,6 +233,86 @@ def test_change_question_does_not_inherit_time_filter() -> None:
     assert any("时间筛选未继承" in note for note in result.notes)
 
 
+def test_change_question_keeps_inherited_metric_on_insight_branch() -> None:
+    """回归高 2 残留：Turn2「为什么降了」必须沿用上一轮的订单数，不能回落到收入。"""
+    dataset = build_dataset_profile(sales_profile_dict())
+    result = _planner().build(
+        "为什么降了",
+        dataset,
+        filters=[{"column": "月份", "op": "eq", "value": "2026-04"}],
+        metric_context="订单数",
+    )
+    types = [step.type for step in result.plan.steps]
+    assert "anomaly_detect" in types
+    attribute = next(step for step in result.plan.steps if step.type == "attribute")
+    assert attribute.metric == "订单数"
+    assert all(
+        step.condition.column != "月份" for step in result.plan.steps if step.type == "filter"
+    )
+
+
+def _profile_with_channel_b() -> dict:
+    """渠道枚举改成「渠道A / 渠道B」，复现问题原文「渠道B内什么产品掉的」。"""
+    profile = sales_profile_dict()
+    for column in profile["tables"][0]["columns"]:
+        if column["name"] == "渠道":
+            column["categorical"] = {
+                "values": [
+                    {"value": "渠道A", "count": 4},
+                    {"value": "渠道B", "count": 4},
+                ],
+                "truncated": False,
+                "cardinality": 2,
+            }
+    return profile
+
+
+def test_inner_wording_inherits_filter_stack_and_metric() -> None:
+    """回归高 2 残留：「渠道B内」要承接 区域=华东 与订单数，不能静默丢上下文。"""
+    dataset = build_dataset_profile(_profile_with_channel_b())
+    result = _planner().build(
+        "渠道B内什么产品掉的",
+        dataset,
+        filters=[{"column": "区域", "op": "eq", "value": "华东"}],
+        metric_context="订单数",
+    )
+    filters = [step.condition for step in result.plan.steps if step.type == "filter"]
+    assert any(condition.column == "区域" and condition.value == "华东" for condition in filters)
+    assert any(condition.column == "渠道" and condition.value == "渠道B" for condition in filters)
+    assert result.plan.intent == "attribution"
+    attribute = next(step for step in result.plan.steps if step.type == "attribute")
+    assert attribute.metric == "订单数"
+    assert "产品" in attribute.dimensions
+
+
+def test_inner_in_ordinary_words_does_not_trigger_carry() -> None:
+    """裸「内」不能误伤「国内 / 内部 / 内容」等普通词。"""
+    dataset = build_dataset_profile(sales_profile_dict())
+    for question in ("国内各区域收入", "内部各区域收入", "内容各区域收入"):
+        plan = _build_with_filters(
+            question,
+            dataset,
+            filters=[{"column": "区域", "op": "eq", "value": "华东"}],
+        )
+        filters = [step.condition for step in plan.steps if step.type == "filter"]
+        assert all(condition.column != "区域" for condition in filters), question
+
+
+def _build_with_filters(question: str, dataset, filters: list) -> AnalysisPlan:
+    return _planner().build(question, dataset, filters).plan
+
+
+def test_count_question_ignores_metric_context() -> None:
+    """回归中 1：「有多少条记录」不能被上一轮指标改写成 sum(收入)。"""
+    dataset = build_dataset_profile(sales_profile_dict())
+    plan = _planner().build("上月各区域有多少条记录", dataset, metric_context="收入").plan
+    filters = [step.condition for step in plan.steps if step.type == "filter"]
+    assert any(condition.column == "月份" and condition.value == "2026-04" for condition in filters)
+    group = next(step for step in plan.steps if step.type == "group_agg")
+    assert group.metrics[0].function == "count"
+    assert group.metrics[0].column is None
+
+
 def test_colloquial_change_drilldown_drops_time_filter_and_keeps_attribution() -> None:
     """「掉的」等口语变化词也要识别为归因追问，不能退化成普通问数。"""
     dataset = build_dataset_profile(sales_profile_dict())
