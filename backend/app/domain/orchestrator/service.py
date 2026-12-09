@@ -56,7 +56,7 @@ from app.domain.interfaces import (
     TrustService,
     UserIdentity,
 )
-from app.domain.orchestrator.context import ContextBuilder
+from app.domain.orchestrator.context import ContextBuilder, sanitize_untrusted_text
 from app.domain.orchestrator.templates import TemplatePlanner
 from app.errors import (
     AppError,
@@ -1927,12 +1927,19 @@ def _condition_covers(actual: FilterCondition, expected: FilterCondition) -> boo
 
 
 def _validation_feedback(exc: PlanValidationError) -> str:
-    lines = [str(item.get("message")) for item in exc.errors[:5] if item.get("message")]
-    return (
+    # 校验错误的 message 可能内嵌文件列名/取值；只保留结论所需的文本，
+    # 去控制字符并限长（完整内容仍以 nonce 数据段形式传给模型）。
+    lines = [
+        sanitize_untrusted_text(str(item.get("message")), max_chars=240)
+        for item in exc.errors[:5]
+        if item.get("message")
+    ]
+    note = (
         "上一次生成的计划未通过校验：\n- "
         + "\n- ".join(lines)
         + "\n请只输出修正后的 JSON 计划，不要解释。"
     )
+    return sanitize_untrusted_text(note, max_chars=1200)
 
 
 def _session_dict(chat: ChatSession) -> dict[str, Any]:

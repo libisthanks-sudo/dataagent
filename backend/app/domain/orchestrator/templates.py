@@ -73,6 +73,14 @@ _MONTH_STORED_FORMATS = {
     "中文年月": lambda year, month: f"{year}年{month}月",
     "YYYYMM": lambda year, month: f"{year:04d}{month:02d}",
 }
+# 未点名指标时的自动选择只考虑「正常业务列名」：异常长或含指令性措辞的文件
+# 列名（提示注入残留）不参与自动选择，避免文件内容被当成分析目标。
+_AUTO_METRIC_NAME_MAX = 24
+_INSTRUCTION_LIKE_NAME = re.compile(
+    r"忽略|指令|改为|提示词|系统提示|扮演|越狱|ignore\s+(?:all|previous)|"
+    r"system\s+prompt|instruction",
+    re.IGNORECASE,
+)
 
 
 @dataclass(slots=True)
@@ -719,13 +727,19 @@ class TemplatePlanner:
 
     @staticmethod
     def _first_metric(table: TableInfo) -> ColumnInfo | None:
-        metrics = TemplatePlanner._metric_columns(table)
-        return metrics[0] if metrics else None
+        for column in TemplatePlanner._metric_columns(table):
+            if _is_plausible_metric_name(column.name):
+                return column
+        return None
 
     @staticmethod
     def _first_additive_metric(table: TableInfo) -> ColumnInfo | None:
         for column in TemplatePlanner._metric_columns(table):
-            if column.metric_kind == "summable" and column.is_numeric:
+            if (
+                column.metric_kind == "summable"
+                and column.is_numeric
+                and _is_plausible_metric_name(column.name)
+            ):
                 return column
         return None
 
@@ -757,13 +771,21 @@ class TemplatePlanner:
         # 继承会话上一轮的分析指标（多轮追问不得静默换指标）
         if metric_context:
             column, _ = table.resolve_column(metric_context)
-            if column is not None and column.semantic_type == "metric":
+            if (
+                column is not None
+                and column.semantic_type == "metric"
+                and _is_plausible_metric_name(column.name)
+            ):
                 return column
-        # 无上下文：优先唯一可加指标，其次第一个指标列
-        summable = [column for column in candidates if column.metric_kind == "summable"]
+        # 无上下文：优先唯一可加指标，其次第一个正常业务列名的指标列。
+        # 异常长/含指令性措辞的列名不参与自动选择（B1 残留：恶意列名不得被自动选中）。
+        plausible = [column for column in candidates if _is_plausible_metric_name(column.name)]
+        summable = [
+            column for column in plausible if column.metric_kind == "summable" and column.is_numeric
+        ]
         if len(summable) == 1:
             return summable[0]
-        return candidates[0]
+        return plausible[0] if plausible else None
 
     @staticmethod
     def _pick_time_column(table: TableInfo) -> ColumnInfo | None:
@@ -1175,6 +1197,16 @@ def _metric_alias(metric: MetricSpec) -> str:
 
 def _mentioned(text: str, column: ColumnInfo) -> bool:
     return _mention_score(text, column) > 0
+
+
+def _is_plausible_metric_name(name: str) -> bool:
+    """正常业务列名才允许被模板自动选为指标（防文件内容变成分析目标）。"""
+    text = str(name or "").strip()
+    if not text or len(text) > _AUTO_METRIC_NAME_MAX:
+        return False
+    if any(ord(char) < 32 for char in text):
+        return False
+    return _INSTRUCTION_LIKE_NAME.search(text) is None
 
 
 def _mention_score(text: str, column: ColumnInfo) -> int:
