@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import pytest
-
 from app.config import Settings
 from app.domain.execution import AnalysisPlan
 from app.domain.execution.profile import build_dataset_profile
 from app.domain.orchestrator.templates import TemplatePlanner
-from app.errors import PlanGenerationError
 from tests.execution_helpers import sales_profile_dict
 
 
@@ -71,14 +68,75 @@ def test_insight_intent_builds_anomaly_and_attribute() -> None:
     assert attribute.top_k == 5
 
 
-def test_insight_without_time_column_raises() -> None:
+def test_insight_without_time_column_degrades_to_cross_section() -> None:
     profile = sales_profile_dict()
     profile["tables"][0]["columns"] = [
         column for column in profile["tables"][0]["columns"] if column["name"] != "月份"
     ]
     dataset = build_dataset_profile(profile)
-    with pytest.raises(PlanGenerationError):
-        _planner().build("为什么收入下降了", dataset)
+    result = _planner().build("为什么收入下降了", dataset)
+    assert result.degraded_reason
+    assert "截面" in " ".join(result.notes)
+    types = [step.type for step in result.plan.steps]
+    assert "anomaly_detect" not in types
+    assert "attribute" not in types
+    assert "group_agg" in types
+    assert result.plan.intent == "query"
+
+
+def test_insight_with_single_period_degrades_to_cross_section() -> None:
+    profile = sales_profile_dict()
+    for column in profile["tables"][0]["columns"]:
+        if column["name"] == "月份":
+            column["temporal"] = {**column["temporal"], "period_count": 1}
+    dataset = build_dataset_profile(profile)
+    result = _planner().build("为什么收入下降了", dataset)
+    assert result.degraded_reason
+    assert "1 个历史周期" in " ".join(result.notes)
+    assert next(step.type for step in result.plan.steps) == "group_agg"
+
+
+def test_named_enum_value_becomes_filter() -> None:
+    plan = _build("为什么华东收入下降了")
+    filters = [step.condition for step in plan.steps if step.type == "filter"]
+    assert any(condition.column == "区域" and condition.value == "华东" for condition in filters)
+    assert [step.type for step in plan.steps if step.type != "filter"] == [
+        "anomaly_detect",
+        "attribute",
+    ]
+
+
+def test_multi_turn_drilldown_uses_attribute_with_inherited_filters() -> None:
+    plan = _build(
+        "渠道B里什么产品掉的",
+        filters=[{"column": "区域", "op": "eq", "value": "华东"}],
+    )
+    assert plan.steps[0].type == "filter"
+    assert plan.steps[0].condition.column == "区域"
+    assert plan.steps[0].condition.value == "华东"
+    assert plan.intent == "attribution"
+    assert [step.type for step in plan.steps[1:]] == ["attribute"]
+    assert plan.steps[1].metric == "收入"
+    assert set(plan.steps[1].dimensions) == {"渠道", "产品"}
+
+
+def test_guided_templates_cover_query_compare_and_attribution() -> None:
+    planner = _planner()
+    dataset = build_dataset_profile(sales_profile_dict())
+    templates = planner.guided_templates(dataset)
+    ids = {template.id for template in templates}
+    assert {"overview_total", "by_dimension", "period_compare", "anomaly_attribution"} <= ids
+    for template in templates:
+        result = planner.build_guided(template.id, dataset)
+        assert result.plan.steps
+        service = _service()
+        service.validate(result.plan.model_dump(mode="json"), sales_profile_dict())
+
+
+def _service():
+    from app.domain.execution import ExecutionServiceImpl
+
+    return ExecutionServiceImpl(Settings(database_url="sqlite:///:memory:"))
 
 
 def test_top_n_parsing() -> None:
@@ -105,3 +163,30 @@ def test_template_plan_is_always_valid() -> None:
     for question in ("上月各渠道收入占比", "各区域收入", "总收入", "收入环比", "为什么收入下降了"):
         plan = _build(question)
         service.validate(plan.model_dump(mode="json"), dataset_dict)
+
+
+def test_compare_with_single_period_degrades_to_cross_section() -> None:
+    profile = sales_profile_dict()
+    for column in profile["tables"][0]["columns"]:
+        if column["name"] == "月份":
+            column["temporal"] = {**column["temporal"], "period_count": 1}
+    dataset = build_dataset_profile(profile)
+    result = _planner().build("收入环比怎么样", dataset)
+    assert result.degraded_reason
+    assert result.plan.intent == "query"
+    assert "compare_period" not in [step.type for step in result.plan.steps]
+    assert "group_agg" in [step.type for step in result.plan.steps]
+
+
+def test_insight_on_ratio_metric_keeps_metric_and_skips_attribution() -> None:
+    dataset = build_dataset_profile(sales_profile_dict())
+    result = _planner().build("为什么利润率下降了", dataset)
+    assert [step.type for step in result.plan.steps] == ["anomaly_detect"]
+    anomaly = result.plan.steps[0]
+    assert anomaly.metric == "利润率"
+    assert anomaly.aggregation == "avg"
+    assert any("不满足可加性" in note for note in result.notes)
+    from app.domain.execution import ExecutionServiceImpl
+
+    service = ExecutionServiceImpl(Settings(database_url="sqlite:///:memory:"))
+    service.validate(result.plan.model_dump(mode="json"), sales_profile_dict())

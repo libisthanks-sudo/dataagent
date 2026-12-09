@@ -70,6 +70,13 @@ class Settings(BaseSettings):
     cache_ttl_seconds: int = 3600  # 执行结果缓存 TTL
     max_plan_steps: int = 20  # 计划步骤数上限（攻击面约束）
 
+    # ---- 洞察 / 异动检测（架构文档 2.4） ----
+    anomaly_ratio_threshold: float = 0.05  # 环比变化率阈值（默认 5%，可配置 5–10%）
+    anomaly_zscore_threshold: float = 2.0  # z-score 显著性阈值（标准差倍数）
+    anomaly_mad_threshold: float = 3.5  # 稳健 MAD 显著性阈值（修正 z 分数）
+    anomaly_significance_min_periods: int = 8  # ≥8 个周期才做显著性判定
+    attribution_top_k: int = 5  # 单维度贡献成员默认 top_k
+
     # ---- LLM（OpenAI 兼容协议；未配置 api_key 时走引导式模板降级） ----
     llm_base_url: str = "https://api.openai.com/v1"
     llm_api_key: str | None = None
@@ -83,6 +90,9 @@ class Settings(BaseSettings):
     llm_temperature: float = 0.1
     llm_plan_repair_attempts: int = 1  # 校验失败反馈 LLM 做一次修订（架构文档 2.3）
     llm_answer_stream_chunk: int = 48  # 本地降级回答的伪流式分片长度
+    # LLM 熔断：连续失败达到阈值即切换引导式模板，冷却后再探测恢复（P3 完整加固）
+    llm_circuit_failures: int = 2
+    llm_circuit_cooldown_seconds: int = 60
 
     # ---- CORS（本地前后端分离开发） ----
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])

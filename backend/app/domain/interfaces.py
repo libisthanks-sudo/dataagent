@@ -238,20 +238,58 @@ class OrchestratorService(Protocol):
 
 @dataclass(slots=True)
 class AttributionResult:
+    """贡献度分解结果（结论文本 + 瀑布图 + 证据表的公共输入）。"""
+
     metric: str
     period: str
     total_delta: float
     contributors: list[dict[str, Any]]
     dimension_ranking: list[dict[str, Any]]
     notes: list[str] = field(default_factory=list)
+    recommended_dimension: str | None = None
+    period_count: int = 0
+    metric_kind: str = "summable"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "metric": self.metric,
+            "period": self.period,
+            "total_delta": self.total_delta,
+            "contributors": self.contributors,
+            "dimension_ranking": self.dimension_ranking,
+            "notes": self.notes,
+            "recommended_dimension": self.recommended_dimension,
+            "period_count": self.period_count,
+            "metric_kind": self.metric_kind,
+        }
 
 
 class InsightService(Protocol):
-    def detect(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
+    """异动检测、贡献度分解、下钻维度推荐（纯计算，不依赖数据库）。"""
 
-    def attribute(self, *args: Any, **kwargs: Any) -> AttributionResult: ...
+    def detect(
+        self,
+        result: ExecutionStepResult,
+        *,
+        period_count: int = 0,
+        method: str = "ratio",
+        threshold: float | None = None,
+        min_periods: int = 8,
+    ) -> dict[str, Any]: ...
 
-    def suggest_drilldown(self, *args: Any, **kwargs: Any) -> list[str]: ...
+    def attribute(
+        self,
+        result: ExecutionStepResult,
+        *,
+        metric: str,
+        metric_kind: str = "summable",
+        period_count: int = 0,
+        current: str | None = None,
+        previous: str | None = None,
+        top_k: int = 5,
+    ) -> AttributionResult: ...
+
+    def suggest_drilldown(self, attribution: AttributionResult) -> list[str]: ...
 
 
 # ---------------------------------------------------------------------------
@@ -292,6 +330,16 @@ class PresentationService(Protocol):
     def to_chart_spec(self, step_result: ExecutionStepResult) -> dict[str, Any]: ...
 
     def export_xlsx(self, step_result: ExecutionStepResult, target: Path) -> Path: ...
+
+    def export_workbook(
+        self,
+        sheets: list[tuple[str, ExecutionStepResult]],
+        target: Path,
+        *,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> Path: ...
+
+    def export_png(self, chart: Mapping[str, Any], target: Path, *, title: str = "") -> Path: ...
 
 
 # ---------------------------------------------------------------------------

@@ -37,6 +37,9 @@ ANOMALY_OUTPUT_COLUMNS = [
     "delta",
     "change_rate",
     "zscore",
+    "mad_score",
+    "period_count",
+    "is_significant",
     "is_anomaly",
 ]
 ATTRIBUTE_OUTPUT_COLUMNS = [
@@ -46,6 +49,8 @@ ATTRIBUTE_OUTPUT_COLUMNS = [
     "previous_value",
     "delta",
     "contribution",
+    "dimension_delta",
+    "dimension_gross",
 ]
 
 

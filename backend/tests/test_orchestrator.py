@@ -334,3 +334,110 @@ def test_session_payload_lists_messages(app, sales_dataset) -> None:
     roles = [message["role"] for message in payload["messages"]]
     assert roles == ["user", "assistant"]
     assert payload["dataset_version"] == sales_dataset["version"]
+
+
+# ---------------------------------------------------------------------------
+# P2：洞察锚点 / 多轮下钻 / 引导式模板
+# ---------------------------------------------------------------------------
+
+
+def test_insight_plan_emits_attribution_insights_and_waterfall(app, sales_dataset) -> None:
+    orchestrator, user, session = _create_session(app, sales_dataset)
+    result = orchestrator.on_user_message(user, session["id"], "为什么收入下降了")
+    assert result["plan"] is not None
+    plan_id = result["plan"]["id"]
+    orchestrator.confirm_plan(user, session["id"], plan_id, approved=True)
+
+    events = app.state.event_bus.replay(session["id"])
+    done = events[-1]
+    assert done["type"] == "done" and done["data"]["status"] == "succeeded"
+    insights = done["data"]["insights"]
+    assert insights["attribution"]["dimension_ranking"]
+    assert insights["attribution"]["recommended_dimension"] in {"区域", "渠道", "产品"}
+    assert done["data"]["suggestions"]
+    charts = [event["data"]["chart"] for event in events if event["type"] == "charts"]
+    assert charts and charts[-1]["type"] == "waterfall"
+
+    with app.state.session_factory() as db:
+        from app.models.entities import ChatMessage
+
+        answer = db.scalars(
+            select(ChatMessage)
+            .where(ChatMessage.session_id == session["id"], ChatMessage.role == "assistant")
+            .order_by(ChatMessage.created_at.desc())
+        ).first()
+        assert answer is not None
+        assert "维度重要性排序" in answer.content
+
+
+def test_multi_turn_drilldown_inherits_session_filters(app, sales_dataset) -> None:
+    orchestrator, user, session = _create_session(app, sales_dataset)
+    first = orchestrator.on_user_message(user, session["id"], "为什么华东收入降了")
+    first_types = [step["type"] for step in first["plan"]["steps"]]
+    assert first_types[:3] == ["filter", "anomaly_detect", "attribute"]
+    assert first["plan"]["steps"][0]["sql"]
+    orchestrator.confirm_plan(user, session["id"], first["plan"]["id"], approved=True)
+
+    second = orchestrator.on_user_message(user, session["id"], "渠道B里什么产品掉的")
+    steps = second["plan"]["steps"]
+    assert [step["type"] for step in steps] == ["filter", "attribute"]
+    assert "区域" in steps[0]["summary"] and "华东" in steps[0]["summary"]
+    assert "产品" in steps[1]["summary"]
+    orchestrator.confirm_plan(user, session["id"], second["plan"]["id"], approved=True)
+    events = app.state.event_bus.replay(session["id"])
+    assert events[-1]["data"]["status"] == "succeeded"
+
+
+def test_guided_templates_report_mode_and_execute_without_llm(app, sales_dataset) -> None:
+    orchestrator, user, session = _create_session(app, sales_dataset)
+    payload = orchestrator.list_templates(user, session["id"])
+    assert payload["mode"] == "guided"
+    assert payload["llm_available"] is False
+    template_ids = {template["id"] for template in payload["templates"]}
+    assert {
+        "overview_total",
+        "by_dimension",
+        "period_compare",
+        "anomaly_attribution",
+    } <= template_ids
+
+    run = orchestrator.run_template(user, session["id"], "period_compare")
+    assert run["template_id"] == "period_compare"
+    assert run["plan"] is not None
+    orchestrator.confirm_plan(user, session["id"], run["plan"]["id"], approved=True)
+    events = app.state.event_bus.replay(session["id"])
+    assert events[-1]["type"] == "done"
+    assert events[-1]["data"]["status"] == "succeeded"
+
+
+def test_unknown_guided_template_is_rejected(app, sales_dataset) -> None:
+    from app.errors import PlanGenerationError
+
+    orchestrator, user, session = _create_session(app, sales_dataset)
+    with pytest.raises(PlanGenerationError):
+        orchestrator.run_template(user, session["id"], "drop_table")
+
+
+def test_single_period_file_degrades_to_cross_section_with_explicit_note(
+    app, single_period_dataset
+) -> None:
+    orchestrator, user, session = _create_session(app, single_period_dataset)
+    result = orchestrator.on_user_message(user, session["id"], "为什么收入下降了")
+    assert result["degraded"] is True
+    assert any("截面" in note for note in result["notes"])
+    assert [step["type"] for step in result["plan"]["steps"]] == ["group_agg", "sort"]
+    orchestrator.confirm_plan(user, session["id"], result["plan"]["id"], approved=True)
+
+    events = app.state.event_bus.replay(session["id"])
+    assert events[-1]["data"]["status"] == "succeeded"
+    with app.state.session_factory() as db:
+        from app.models.entities import ChatMessage
+
+        answer = db.scalars(
+            select(ChatMessage)
+            .where(ChatMessage.session_id == session["id"], ChatMessage.role == "assistant")
+            .order_by(ChatMessage.created_at.desc())
+        ).first()
+        assert answer is not None
+        assert "缺少历史周期" in answer.content
+        assert "截面分布分析" in answer.content

@@ -39,6 +39,9 @@ from app.errors import PlanValidationError
 
 _AGG_FUNCTIONS = {"sum": "SUM", "avg": "AVG", "count": "COUNT", "max": "MAX", "min": "MIN"}
 
+# 稳健 z 分数的修正系数（与 insight.statistics.robust_zscore 保持同一公式）
+_MAD_TO_SIGMA = 0.6744897501960817
+
 
 class PlanCompiler:
     """把已通过校验的计划编译为逐步 SQL。"""
@@ -191,10 +194,15 @@ FROM cur CROSS JOIN prev_period"""
             granularity=step.granularity,
         )
         aggregate = _aggregate_column_sql(step.aggregation, step.metric, table)
+        threshold = self._anomaly_threshold(step)
         if step.method == "ratio":
-            anomaly_condition = f'abs(coalesce("change_rate", 0)) >= {float(step.threshold)}'
-        else:
-            anomaly_condition = f'abs(coalesce("zscore", 0)) >= {float(step.threshold)}'
+            anomaly_condition = f'abs(coalesce("change_rate", 0)) >= {float(threshold)}'
+        elif step.method == "zscore":
+            anomaly_condition = f'abs(coalesce("zscore", 0)) >= {float(threshold)}'
+        else:  # mad：稳健 z 分数（对离群点与偏态更稳健）
+            anomaly_condition = f'abs(coalesce("mad_score", 0)) >= {float(threshold)}'
+        min_periods = self.settings.anomaly_significance_min_periods
+        mad_threshold = self.settings.anomaly_mad_threshold
         return f"""WITH base AS (
   SELECT *, {time_expr} AS "__period" FROM {previous}
 ),
@@ -202,21 +210,43 @@ agg AS (
   SELECT "__period" AS "__p", {aggregate} AS "__v" FROM base
   GROUP BY 1
 ),
+stats AS (
+  SELECT *, median("__v") OVER () AS "__median" FROM agg
+),
+mad_calc AS (
+  SELECT *, median(abs("__v" - "__median")) OVER () AS "__mad" FROM stats
+),
 series AS (
-  SELECT "__p", "__v",
+  SELECT "__p", "__v", "__median", "__mad",
          lag("__v") OVER (ORDER BY "__p") AS "previous_value",
          "__v" - lag("__v") OVER (ORDER BY "__p") AS "delta",
          CASE WHEN lag("__v") OVER (ORDER BY "__p") = 0 THEN NULL
               ELSE ("__v" - lag("__v") OVER (ORDER BY "__p"))
                    / abs(lag("__v") OVER (ORDER BY "__p")) END AS "change_rate",
-         ("__v" - avg("__v") OVER ()) / nullif(stddev_samp("__v") OVER (), 0) AS "zscore"
-  FROM agg
+         ("__v" - avg("__v") OVER ()) / nullif(stddev_samp("__v") OVER (), 0) AS "zscore",
+         {_MAD_TO_SIGMA} * ("__v" - "__median") / nullif("__mad", 0) AS "mad_score",
+         count(*) OVER () AS "__period_count"
+  FROM mad_calc
 )
 SELECT "__p" AS "period", "__v" AS "value", "previous_value", "delta", "change_rate", "zscore",
+       "mad_score", "__period_count" AS "period_count",
+       CASE WHEN "__period_count" >= {min_periods}
+            THEN abs(coalesce("mad_score", "zscore", 0)) >= {float(mad_threshold)}
+            ELSE NULL END AS "is_significant",
        CASE WHEN "previous_value" IS NULL THEN FALSE ELSE {anomaly_condition} END AS "is_anomaly"
 FROM series
 ORDER BY "period"
 """
+
+    def _anomaly_threshold(self, step: AnomalyDetectStep) -> float:
+        """步骤显式阈值优先；否则按 method 使用服务端默认（5% / 2σ / 3.5）。"""
+        if step.threshold is not None:
+            return float(step.threshold)
+        if step.method == "zscore":
+            return float(self.settings.anomaly_zscore_threshold)
+        if step.method == "mad":
+            return float(self.settings.anomaly_mad_threshold)
+        return float(self.settings.anomaly_ratio_threshold)
 
     # ------------------------------------------------------------------
     # attribute（贡献度分解）
@@ -288,12 +318,15 @@ unioned AS (
 scored AS (
   SELECT *,
          "delta" / NULLIF(SUM(abs("delta")) OVER (PARTITION BY "dimension"), 0) AS "contribution",
+         SUM("delta") OVER (PARTITION BY "dimension") AS "dimension_delta",
+         SUM(abs("delta")) OVER (PARTITION BY "dimension") AS "dimension_gross",
          row_number() OVER (
            PARTITION BY "dimension" ORDER BY abs("delta") DESC NULLS LAST
          ) AS "__rank"
   FROM unioned
 )
-SELECT "dimension", "member", "current_value", "previous_value", "delta", "contribution"
+SELECT "dimension", "member", "current_value", "previous_value", "delta", "contribution",
+       "dimension_delta", "dimension_gross"
 FROM scored
 WHERE "__rank" <= {step.top_k}
 ORDER BY "dimension", abs("delta") DESC NULLS LAST"""

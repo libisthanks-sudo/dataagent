@@ -232,6 +232,30 @@ class TraceEntry(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
+class Share(Base):
+    """会话只读分享（能力 token；库中只存 SHA-256 摘要）。
+
+    分享视图固定数据集版本（session.dataset_version），回放用已存计划对锁定
+    Parquet 快照重执行，结果确定可复现（架构文档 2.7）。
+    """
+
+    __tablename__ = "shares"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    session_id: Mapped[str] = mapped_column(
+        ForeignKey("sessions.id", ondelete="CASCADE"), index=True
+    )
+    dataset_id: Mapped[str] = mapped_column(
+        ForeignKey("datasets.id", ondelete="CASCADE"), index=True
+    )
+    dataset_version: Mapped[int] = mapped_column(Integer, default=1)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    created_by: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
 class AuditLog(Base):
     """append-only 审计日志（P0 起记录关键写操作，P3 补全覆盖）。"""
 

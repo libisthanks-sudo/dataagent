@@ -32,7 +32,7 @@ PLAN_SYSTEM_PROMPT = """你是 dataagent 的分析计划生成器。用户最多
 1. filter: {"id":"step_1","type":"filter","condition":{"column":"列名","op":"in|eq|gt|lt|between","value":...}}
 2. group_agg: {"id":"step_2","type":"group_agg","dimensions":["维度列"],"metrics":[{"column":"指标列","function":"sum|avg|count|max|min|distinct","alias":null}]}
 3. compare_period: {"id":"step_3","type":"compare_period","metric":"指标列","time_column":"时间列","granularity":"day|week|month|quarter|year","aggregation":"sum","current":null,"previous":null}
-4. anomaly_detect: {"id":"step_3","type":"anomaly_detect","metric":"指标列","time_column":"时间列","granularity":"month","threshold":0.05,"method":"ratio|zscore"}
+4. anomaly_detect: {"id":"step_3","type":"anomaly_detect","metric":"指标列","time_column":"时间列","granularity":"month","threshold":null,"method":"ratio|zscore|mad"}（threshold 可省略：ratio 默认 5%，zscore 默认 2σ，mad 默认 3.5）
 5. attribute: {"id":"step_4","type":"attribute","metric":"指标列","time_column":"时间列","granularity":"month","dimensions":["维度列"],"top_k":5}
 6. drilldown: {"id":"step_3","type":"drilldown","dimensions":["维度列"],"metric":"指标列","aggregation":"sum","filters":[],"top_k":10}
 7. sort: {"id":"step_5","type":"sort","column":"结果列名","direction":"desc"}
@@ -47,6 +47,11 @@ PLAN_SYSTEM_PROMPT = """你是 dataagent 的分析计划生成器。用户最多
 - 汇总结果排序：group_agg 之后的 sort/top_n 必须引用 group_agg 的输出列名（指标别名默认是「指标列_函数」，如 收入_sum）。
 - 问数（S1）通常是 filter → group_agg → sort；不要生成多余的步骤。
 - 指标类型 summable 才能做贡献度分解（attribute）。
+- 异动归因（S3）：先 anomaly_detect 再 attribute，两者都基于明细数据（不要接在 group_agg 之后）；
+  时间列 period_count < 2 时不要生成异动/归因步骤，改用 group_agg 做截面分布分析并在 rationale 说明。
+- 多轮下钻：下方「已应用的筛选」是会话 filter 栈；追问（如「其中…」「…里什么产品掉的」）必须
+  先用 filter 步骤显式继承这些条件，再生成 attribute（问「为什么/掉了」）或 drilldown（问「分布/明细」）。
+- 相关性维度选择：优先选择类别列（categorical）做 attribute 的 dimensions，最多 3 个。
 """
 
 ANSWER_SYSTEM_PROMPT = """你是数据分析师。只根据用户问题、分析计划与给出的聚合结果回答，不得编造数据。
