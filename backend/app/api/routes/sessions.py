@@ -11,10 +11,12 @@ from collections.abc import Iterator
 from typing import Any
 
 from fastapi import APIRouter, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 
 from app.api.deps import CurrentUser, DbSession, Platform, load_accessible_dataset
 from app.api.schemas import (
+    CapabilitiesOut,
+    ExportRequest,
     MessageCreatedOut,
     MessageCreateRequest,
     PlanConfirmOut,
@@ -23,6 +25,9 @@ from app.api.schemas import (
     SessionDetailOut,
     SessionOut,
     SessionUpdateRequest,
+    ShareCreateOut,
+    TemplateRunOut,
+    TemplatesOut,
     TraceOut,
 )
 from app.errors import SessionNotFoundError
@@ -130,6 +135,94 @@ def get_trace(
         "dataset_version": chat.dataset_version,
         "items": request.app.state.trust.list_trace(chat.id),
     }
+
+
+@router.get(
+    "/{session_id}/capabilities",
+    response_model=CapabilitiesOut,
+    summary="LLM 能力与当前交互模式（assistant / guided）",
+)
+def get_capabilities(
+    session_id: str,
+    request: Request,
+    session: DbSession,
+    user: CurrentUser,
+) -> dict[str, Any]:
+    _assert_session_owner(session, user.id, session_id)
+    return request.app.state.orchestrator.capabilities(user, session_id)
+
+
+@router.get(
+    "/{session_id}/templates",
+    response_model=TemplatesOut,
+    summary="引导式问题模板（LLM 断供时的确定性入口）",
+)
+def list_templates(
+    session_id: str,
+    request: Request,
+    session: DbSession,
+    user: CurrentUser,
+) -> dict[str, Any]:
+    _assert_session_owner(session, user.id, session_id)
+    return request.app.state.orchestrator.list_templates(user, session_id)
+
+
+@router.post(
+    "/{session_id}/templates/{template_id}",
+    response_model=TemplateRunOut,
+    status_code=202,
+    summary="执行引导式模板：模板直接映射为分析计划，全链路不经 LLM",
+)
+async def run_template(
+    session_id: str,
+    template_id: str,
+    request: Request,
+    session: DbSession,
+    user: CurrentUser,
+) -> dict[str, Any]:
+    _assert_session_owner(session, user.id, session_id)
+    orchestrator = request.app.state.orchestrator
+    return await asyncio.to_thread(orchestrator.run_template, user, session_id, template_id)
+
+
+@router.post(
+    "/{session_id}/export",
+    summary="导出分析结果（xlsx / png 文件流）",
+    response_class=FileResponse,
+)
+def export_session(
+    session_id: str,
+    payload: ExportRequest,
+    request: Request,
+    session: DbSession,
+    user: CurrentUser,
+) -> FileResponse:
+    _assert_session_owner(session, user.id, session_id)
+    path, filename = request.app.state.orchestrator.export_session(
+        user, session_id, export_format=payload.format, step_id=payload.step_id
+    )
+    media_type = (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        if payload.format == "xlsx"
+        else "image/png"
+    )
+    return FileResponse(path, filename=filename, media_type=media_type)
+
+
+@router.post(
+    "/{session_id}/share",
+    response_model=ShareCreateOut,
+    status_code=201,
+    summary="生成只读分享链接（回放视图）",
+)
+def create_share(
+    session_id: str,
+    request: Request,
+    session: DbSession,
+    user: CurrentUser,
+) -> dict[str, Any]:
+    _assert_session_owner(session, user.id, session_id)
+    return request.app.state.orchestrator.create_share(user, session_id)
 
 
 @router.get("/{session_id}/stream", summary="SSE：执行事件与回答流")
