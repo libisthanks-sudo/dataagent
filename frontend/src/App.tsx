@@ -36,6 +36,8 @@ export default function App() {
   async function handleLogout() {
     try {
       await api.logout();
+    } catch {
+      // 会话可能已过期；无论如何回到登录页
     } finally {
       setUser(null);
     }
