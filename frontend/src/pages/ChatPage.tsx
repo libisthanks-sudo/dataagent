@@ -243,11 +243,12 @@ export function ChatPage({ user, dataset, onBack, onLogout, onSessionExpired }: 
   }, [session, mode, refreshTemplates]);
 
   const openStream = useCallback(
-    (sessionId: string) => {
+    (sessionId: string, streamFrom?: number | null) => {
       streamRef.current?.close();
       finalAnswerRef.current = "";
       setDraft("");
-      const source = new EventSource(sessionStreamUrl(sessionId));
+      // 从本轮执行的起点接入，避免服务端重放历史事件（旧 done 会立即关闭连接）
+      const source = new EventSource(sessionStreamUrl(sessionId, streamFrom));
       streamRef.current = source;
 
       const on = <T,>(type: string, handler: (data: T) => void) => {
@@ -386,7 +387,7 @@ export function ChatPage({ user, dataset, onBack, onLogout, onSessionExpired }: 
         setStepStates(initial);
       } else if (response.job_id) {
         setExecuting(true);
-        openStream(current.id);
+        openStream(current.id, response.stream_from);
       }
       if (response.notes?.length) {
         setNotice(response.notes.join("；"));
@@ -498,10 +499,10 @@ export function ChatPage({ user, dataset, onBack, onLogout, onSessionExpired }: 
     setBusy(true);
     setError(null);
     try {
-      await api.confirmPlan(current.id, plan.id, true);
+      const result = await api.confirmPlan(current.id, plan.id, true);
       setPlan({ ...plan, status: "confirmed" });
       setExecuting(true);
-      openStream(current.id);
+      openStream(current.id, result.stream_from);
     } catch (caught) {
       handleError(caught);
     } finally {

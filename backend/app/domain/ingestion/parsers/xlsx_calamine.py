@@ -19,6 +19,7 @@ class CalamineParser:
 
     def iter_sheets(self, path: Path) -> Iterator[SheetStream]:
         try:
+            import python_calamine
             from python_calamine import CalamineWorkbook
         except ImportError as exc:  # pragma: no cover - 依赖缺失时的明确报错
             raise ParseError("未安装 python-calamine，无法使用 calamine 解析器") from exc
@@ -31,8 +32,25 @@ class CalamineParser:
                 details={"reason": str(exc)},
             ) from exc
 
+        # 可见性元数据（python-calamine 0.4+）；旧版本无该属性时按全部可见处理。
+        visible_enum = getattr(python_calamine, "SheetVisibleEnum", None)
+        hidden_by_name: dict[str, bool] = {}
+        for item in getattr(workbook, "sheets_metadata", None) or []:
+            name = getattr(item, "name", "")
+            visible = getattr(item, "visible", None)
+            if not name or visible is None:
+                continue
+            if visible_enum is not None:
+                hidden_by_name[name] = visible != visible_enum.Visible
+            else:  # pragma: no cover - 仅兼容旧版 calamine
+                hidden_by_name[name] = str(visible).lower().endswith("hidden")
+
         for name in workbook.sheet_names:
-            yield SheetStream(name=name, rows=self._iter_sheet_rows(workbook, name))
+            yield SheetStream(
+                name=name,
+                rows=self._iter_sheet_rows(workbook, name),
+                hidden=hidden_by_name.get(name, False),
+            )
 
     @staticmethod
     def _iter_sheet_rows(workbook: Any, name: str) -> Iterator[list[Any]]:

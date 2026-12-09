@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import date, datetime
 
 from app.domain.ingestion.type_inference import (
+    InferredColumn,
+    coerce_column_to_arrow,
     coerce_value,
     infer_column,
     is_empty,
@@ -87,3 +89,13 @@ def test_coerce_native_datetime_mixed_strings() -> None:
     assert column.kind == "datetime"
     value, ok = coerce_value("2026-01-02", column)
     assert ok and value == datetime(2026, 1, 2)
+
+
+def test_string_empty_cells_are_normalized_to_null() -> None:
+    """空字符串/纯空白与 None 等价：否则 null_count 与枚举画像会把「空」当真实值。"""
+    column = InferredColumn(name="区域", kind="string")
+    array, failed, attempted, examples = coerce_column_to_arrow(
+        column, ["华东", "", "   ", None, "华南"]
+    )
+    assert array.to_pylist() == ["华东", None, None, None, "华南"]
+    assert failed == 0 and attempted == 0 and examples == []

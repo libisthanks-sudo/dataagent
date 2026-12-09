@@ -332,6 +332,31 @@ def test_golden_path_filter_group_sort(tmp_path: Path) -> None:
     ]
 
 
+def test_synonym_dimension_plan_compiles_and_executes(tmp_path: Path) -> None:
+    """回归：业务同义词维度（地区→区域）后接同名排序必须可执行，而不是 Binder Error。"""
+    parquet = build_parquet(tmp_path / "table_1.parquet")
+    service = _service()
+    plan = _plan(
+        [
+            {
+                "id": "step_1",
+                "type": "group_agg",
+                "dimensions": ["地区"],
+                "metrics": [{"column": "收入", "function": "sum"}],
+            },
+            {"id": "step_2", "type": "sort", "column": "地区", "direction": "desc"},
+        ]
+    )
+    service.validate(plan, sales_profile_dict())
+    results = service.execute(service.compile(plan, sales_profile_dict()), sales_artifact(parquet))
+    assert [result.status for result in results] == ["succeeded", "succeeded"]
+    assert results[-1].columns == ["地区", "收入_sum"]
+    by_region = {row["地区"]: row["收入_sum"] for row in results[-1].rows}
+    assert by_region == {"华东": 33500.5, "华南": 27500.0, "华北": 13700.0}
+    # ORDER BY 按字符串（UTF-8）降序，与 DuckDB 的二进制排序一致
+    assert [row["地区"] for row in results[-1].rows] == sorted(by_region, reverse=True)
+
+
 def test_compare_period_values(tmp_path: Path) -> None:
     parquet = build_parquet(tmp_path / "table_1.parquet")
     service = _service()

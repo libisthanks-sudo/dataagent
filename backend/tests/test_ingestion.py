@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from openpyxl import Workbook
 
 from app.domain.ingestion import IngestionServiceImpl
 from app.domain.interfaces import DatasetSource
@@ -74,6 +75,30 @@ def test_ingest_multi_sheet_skips_empty(tmp_path: Path) -> None:
     empty_report = [item for item in result.parse_report["tables"] if item["name"] == "空表"]
     assert empty_report and empty_report[0]["skipped"] is True
     assert any("无数据行" in warning for warning in result.parse_report["warnings"])
+
+
+@pytest.mark.parametrize("mode", ["openpyxl", "calamine"])
+def test_ingest_skips_hidden_sheet(mode: str, tmp_path: Path) -> None:
+    """隐藏 Sheet 不应被当成数据集表（两类解析器行为一致）。"""
+    storage, ingestion, _ = _pipeline(tmp_path, xlsx_parser=mode)
+    path = tmp_path / "hidden.xlsx"
+    workbook = Workbook()
+    workbook.active.title = "销售"
+    workbook.active.append(["月份", "收入"])
+    for index in range(3):
+        workbook.active.append([f"2026-0{index + 1}", 100 + index])
+    hidden = workbook.create_sheet("隐藏")
+    hidden.append(["秘密", "值"])
+    hidden.append(["x", 1])
+    hidden.sheet_state = "hidden"
+    workbook.save(path)
+
+    result = _ingest(storage, ingestion, path, "xlsx")
+
+    assert [table.name for table in result.dataset.tables] == ["销售"]
+    hidden_report = [item for item in result.parse_report["tables"] if item["name"] == "隐藏"]
+    assert hidden_report and hidden_report[0]["hidden"] is True
+    assert hidden_report[0]["skipped"] is True
 
 
 def test_ingest_title_row(tmp_path: Path) -> None:

@@ -133,6 +133,8 @@ class MessageCreatedOut(BaseModel):
     job_id: str | None = None
     degraded: bool = False
     notes: list[str] = Field(default_factory=list)
+    # SSE 起点：客户端接入事件流时传 last_event_id=stream_from，避免重放历史事件
+    stream_from: int | None = None
 
 
 class PlanConfirmRequest(BaseModel):
@@ -144,6 +146,7 @@ class PlanConfirmOut(BaseModel):
     status: str
     plan_id: str
     job_id: str | None = None
+    stream_from: int | None = None
 
 
 class TraceOut(BaseModel):

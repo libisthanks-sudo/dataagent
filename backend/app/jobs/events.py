@@ -64,6 +64,15 @@ class SessionEventBus:
                     return []
                 self._condition.wait(remaining)
 
+    def current_seq(self, session_id: str) -> int:
+        """返回该会话当前已发布的最大事件序号（0 表示尚无事件）。
+
+        客户端可用它作为新的 SSE 起点，避免重放历史事件（多轮对话时
+        上一轮的 ``done`` 会让新连接立即关闭）。
+        """
+        with self._condition:
+            return self._counters.get(session_id, 0)
+
     def clear(self, session_id: str) -> None:
         with self._condition:
             self._buffers.pop(session_id, None)
