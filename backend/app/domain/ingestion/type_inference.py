@@ -330,8 +330,12 @@ def _bulk_arrow_array(column: InferredColumn, values: Sequence[Any]) -> pa.Array
         raise pa.ArrowTypeError("float 列包含非数值单元格")
 
     if kind == "string":
+        # 空字符串/纯空白单元格在语义上等于空值（与慢路径 coerce_value 一致），
+        # 否则 null_count / 空值率 / 枚举值会把「空」当成一个真实取值。
+        normalized = [None if is_empty(value) else value for value in values]
+        non_null = [value for value in normalized if value is not None]
         if all(type(value) is str for value in non_null):
-            return pa.array(values, type=pa.string())
+            return pa.array(normalized, type=pa.string())
         raise pa.ArrowTypeError("string 列包含非字符串单元格")
 
     if kind == "bool":

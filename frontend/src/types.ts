@@ -199,6 +199,7 @@ export interface MessageCreated {
   job_id: string | null;
   degraded: boolean;
   notes: string[];
+  stream_from?: number | null;
 }
 
 export interface TraceItem {

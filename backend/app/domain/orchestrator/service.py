@@ -266,6 +266,9 @@ class OrchestratorServiceImpl:
                 **plan_preview(plan, compiled),
             },
         )
+        # 本次执行事件的起点：客户端从这个序号之后接入 SSE，避免重放上一轮事件
+        # （上一轮的 done 会让新连接立即关闭，多轮对话因此失效）。
+        stream_from = self.event_bus.current_seq(chat.id)
         if not preview:
             self._submit(plan_record.id, job_id)
         return {
@@ -274,6 +277,7 @@ class OrchestratorServiceImpl:
             "job_id": job_id,
             "degraded": degraded,
             "notes": notes,
+            "stream_from": stream_from,
         }
 
     def confirm_plan(
@@ -306,7 +310,11 @@ class OrchestratorServiceImpl:
                 self.event_bus.publish(
                     chat.id, "done", {"plan_id": plan_record.id, "status": "cancelled"}
                 )
-                return {"status": "cancelled", "plan_id": plan_record.id}
+                return {
+                    "status": "cancelled",
+                    "plan_id": plan_record.id,
+                    "stream_from": self.event_bus.current_seq(chat.id),
+                }
 
             dataset = self._load_dataset(db, chat.dataset_id)
             profile_dict = self._profile_context(db, dataset, chat.dataset_version)
@@ -325,8 +333,15 @@ class OrchestratorServiceImpl:
             job_id = job.id
             db.commit()
 
+        # 执行事件的起点：客户端从这里之后接入 SSE（跳过历史 done，支持多轮对话）。
+        stream_from = self.event_bus.current_seq(session_id)
         self._submit(plan_record.id, job_id)
-        return {"status": "executing", "plan_id": plan_record.id, "job_id": job_id}
+        return {
+            "status": "executing",
+            "plan_id": plan_record.id,
+            "job_id": job_id,
+            "stream_from": stream_from,
+        }
 
     # ==================================================================
     # 后台执行

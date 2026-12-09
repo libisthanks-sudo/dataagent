@@ -118,7 +118,14 @@ class PlanCompiler:
         return f"SELECT * FROM {previous}\nWHERE {condition}"
 
     def _compile_group_agg(self, step: GroupAggStep, previous: str, table: TableInfo) -> str:
-        dimensions = [quote_ident(self._column(name, table).name) for name in step.dimensions]
+        dimensions = []
+        for name in step.dimensions:
+            column = self._column(name, table)
+            expression = quote_ident(column.name)
+            if column.name != name:
+                # 同义词/归一化列名：按计划中的名字输出，保证下游 sort/top_n 引用的列名一致
+                expression += f" AS {quote_ident(name)}"
+            dimensions.append(expression)
         metrics = [
             f"{_aggregate_sql(metric, table)} AS {quote_ident(metric_alias(metric))}"
             for metric in step.metrics
@@ -322,7 +329,13 @@ ORDER BY "dimension", abs("delta") DESC NULLS LAST"""
         else:
             base_cte = ""
 
-        dimensions = [quote_ident(self._column(name, table).name) for name in step.dimensions]
+        dimensions = []
+        for name in step.dimensions:
+            column = self._column(name, table)
+            expression = quote_ident(column.name)
+            if column.name != name:
+                expression += f" AS {quote_ident(name)}"
+            dimensions.append(expression)
         alias = drilldown_alias(step.metric, step.aggregation)
         if step.metric is None:
             aggregate = "COUNT(*)"
