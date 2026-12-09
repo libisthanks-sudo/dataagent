@@ -168,6 +168,16 @@ class InsightServiceImpl(InsightService):
     ) -> AttributionResult:
         """把 ``attribute`` 的明细行整理为贡献度排名与可下钻维度。"""
         rows = [row for row in result.rows if isinstance(row, Mapping)]
+        # 编译器在每条结果行输出**筛选后**的周期数；它比列画像的全局周期数
+        # 更可信（继承时间筛选后可能只剩 1 个周期，此时不存在「变化」）。
+        # 0 表示未知（手工构造的测试行/旧轨迹），不能用它判定降级。
+        row_period_counts = [
+            int(row.get("period_count")) for row in rows if row.get("period_count") is not None
+        ]
+        effective_periods = (
+            max(row_period_counts) if row_period_counts else max(0, int(period_count or 0))
+        )
+        degraded = bool(rows) and 0 < effective_periods < 2
         notes: list[str] = []
         grouped = _group_by_dimension(rows)
         ranking: list[dict[str, Any]] = []
@@ -253,10 +263,24 @@ class InsightServiceImpl(InsightService):
             base = max(abs(max(totals)), abs(min(totals)), 1e-9)
             if spread / base > 0.005:
                 notes.append("各维度总变化不一致（可能存在缺失成员或不完整周期），请结合明细核对。")
-        if period_count and period_count < 2:
-            notes.insert(0, _MISSING_PERIODS_NOTE)
-        if top_k > 0 and len(contributors) < top_k and len(rows) < top_k:
-            notes.append(f"可分解成员少于 top_k={top_k}，已返回全部成员。")
+        if any(item["member"] == "其他" for item in contributors):
+            notes.append(
+                "部分尾部成员已合并为「其他」汇总桶；输出成员 Δ 之和仍等于维度总变化，"
+                "可与证据表/瀑布图逐项对账。"
+            )
+        if degraded:
+            notes.insert(
+                0,
+                f"筛选范围内仅有 {effective_periods} 个周期（<2），无法构成时间对比；"
+                "已降级为截面分析，成员值不能当作「变化贡献」。",
+            )
+            # 周期不足时不存在可信的变化额与贡献排名：不要把整期值当变化额
+            ranking = []
+            recommended = None
+            total_delta = 0.0
+        else:
+            if top_k > 0 and len(contributors) < top_k and len(rows) < top_k:
+                notes.append(f"可分解成员少于 top_k={top_k}，已返回全部成员。")
 
         return AttributionResult(
             metric=metric,
@@ -266,8 +290,9 @@ class InsightServiceImpl(InsightService):
             dimension_ranking=ranking,
             notes=_dedup(notes),
             recommended_dimension=recommended,
-            period_count=period_count,
+            period_count=effective_periods,
             metric_kind=metric_kind,
+            degraded=degraded,
         )
 
     # ------------------------------------------------------------------
@@ -311,12 +336,20 @@ def _effective_period_count(rows: list[Mapping[str, Any]], fallback: int) -> int
 
 
 def _latest_comparable_row(rows: list[Mapping[str, Any]]) -> Mapping[str, Any] | None:
+    """按周期值本身取最新行，而不是依赖数组末行。
+
+    执行器已不再截断异动序列，但排序责任仍留给 insight：SQL 的 ORDER BY
+    可能因方言/展示层重排而丢失，按 ``period`` 取最大值才是最新周期的
+    唯一确定口径（ISO 日期/年月/年格式的字符串序与时间序一致）。
+    """
     candidates = [
         row
         for row in rows
         if row.get("previous_value") is not None and to_float(row.get("value")) is not None
     ]
-    return candidates[-1] if candidates else None
+    if not candidates:
+        return None
+    return max(candidates, key=lambda row: str(row.get("period") or ""))
 
 
 def _group_by_dimension(rows: list[Mapping[str, Any]]) -> OrderedDict[str, list[Mapping[str, Any]]]:

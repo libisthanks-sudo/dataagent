@@ -3,7 +3,9 @@
 - 每个请求一个连接，请求结束释放（无状态、天然并发安全，架构文档 2.8）；
 - 单步骤超时默认 30s：触发 ``conn.interrupt()`` 中止该步，返回已完成步骤的
   部分结果，由编排层给出明确降级提示（架构文档 2.9）；
-- 结果规整：行 ≤ 50、列 ≤ 10，数值保留有效位；原始数据行不进入 LLM 上下文。
+- 结果规整：行 ≤ 50、列 ≤ 10，数值保留有效位；异动/归因聚合行不截断
+  （它们不含原始明细，但截断会丢失最新周期/破坏可加性）；原始数据行不进入
+  LLM 上下文。截断结果额外给出真实 ``total_rows`` 与数值列 SQL 合计。
 """
 
 from __future__ import annotations
@@ -22,6 +24,15 @@ import duckdb
 from app.config import Settings
 from app.domain.execution.sql import quote_ident, quote_literal
 from app.domain.interfaces import DatasetArtifact, ExecutionStepResult
+
+# 聚合类步骤的每一行都是汇总结果（不含原始明细）：异动序列需要完整历史才
+# 能定位最新周期，归因成员受 dimensions × top_k 约束（≤ 8×51 行）——
+# 两者都不走 50 行展示上限，避免截断最新周期/丢掉成员破坏可加性。
+_UNTRUNCATED_STEP_TYPES = {"anomaly_detect", "attribute"}
+
+# 会被截断、且需要 SQL 侧合计以便结论对账的聚合/整形步骤。
+# sort/top_n/limit 只是对聚合结果重排/限行，SQL 侧合计与上游一致。
+_AGGREGATE_STEP_TYPES = {"group_agg", "drilldown", "sort", "top_n", "limit"}
 
 
 class DuckDBExecutor:
@@ -100,25 +111,30 @@ class DuckDBExecutor:
         timer.daemon = True
         timer.start()
         # export 步骤是 S2 取数：允许取到 export_max_rows（默认 5 万）与 30 列；
-        # 其余步骤仍按「≤50 行 × ≤10 列」规整，原始数据行不进入上下文。
-        row_limit = (
-            self.settings.export_max_rows
-            if step_type == "export"
-            else self.settings.result_max_rows
-        )
+        # 异动/归因聚合行不含原始明细，不按展示上限截断；其余步骤仍按
+        # 「≤50 行 × ≤10 列」规整，原始数据行不进入上下文。
+        if step_type == "export":
+            row_limit: int | None = self.settings.export_max_rows
+        elif step_type in _UNTRUNCATED_STEP_TYPES:
+            row_limit = None
+        else:
+            row_limit = self.settings.result_max_rows
         column_limit = 30 if step_type == "export" else self.settings.result_max_columns
         try:
-            cursor = connection.execute(
-                f"SELECT * FROM (\n{sql}\n) AS __result LIMIT {row_limit + 1}"
-            )
+            if row_limit is None:
+                cursor = connection.execute(sql)
+            else:
+                cursor = connection.execute(
+                    f"SELECT * FROM (\n{sql}\n) AS __result LIMIT {row_limit + 1}"
+                )
             description = cursor.description or []
             columns = [str(item[0]) for item in description]
             rows = cursor.fetchall()
-            truncated = len(rows) > row_limit
+            row_truncated = row_limit is not None and len(rows) > row_limit
             kept_columns = columns[:column_limit]
-            if len(columns) > len(kept_columns):
-                truncated = True
-            kept_rows = rows[:row_limit]
+            column_truncated = len(columns) > len(kept_columns)
+            truncated = row_truncated or column_truncated
+            kept_rows = rows[:row_limit] if row_limit is not None else rows
             decimals = self.settings.result_float_decimals
             records = [
                 {
@@ -127,16 +143,26 @@ class DuckDBExecutor:
                 }
                 for row in kept_rows
             ]
+            total_rows = len(rows)
+            if row_truncated:
+                counted = _count_rows(connection, sql)
+                if counted is not None and counted >= len(rows):
+                    total_rows = counted
+            aggregates: dict[str, float] = {}
+            if row_truncated and step_type in _AGGREGATE_STEP_TYPES:
+                aggregates = _numeric_totals(connection, sql, description, decimals)
             return ExecutionStepResult(
                 step_id=step_id,
                 sql=sql,
                 rows=records,
-                row_count=len(rows),
+                row_count=total_rows,
                 truncated=truncated,
                 duration_ms=int((time.perf_counter() - started) * 1000),
                 columns=kept_columns,
                 status="succeeded",
                 step_type=step_type,
+                total_rows=total_rows,
+                aggregates=aggregates,
             )
         except Exception as exc:  # duckdb.Error / InterruptException / 其他运行时错误
             duration_ms = int((time.perf_counter() - started) * 1000)
@@ -158,6 +184,65 @@ class DuckDBExecutor:
             )
         finally:
             timer.cancel()
+
+
+def _count_rows(connection: duckdb.DuckDBPyConnection, sql: str) -> int | None:
+    """结果集真实行数：仅在展示层截断时额外执行一次 COUNT(*)。
+
+    失败（超时/中断）不阻断主结果返回，由调用方回退到已取行数。
+    """
+    try:
+        row = connection.execute(f"SELECT COUNT(*) FROM (\n{sql}\n) AS __count").fetchone()
+    except Exception:  # 冗余查询失败不影响主结果
+        return None
+    if row is None:
+        return None
+    try:
+        return int(row[0])
+    except (TypeError, ValueError):  # pragma: no cover - COUNT(*) 必然可转 int
+        return None
+
+
+def _numeric_totals(
+    connection: duckdb.DuckDBPyConnection,
+    sql: str,
+    description: list[Any],
+    decimals: int,
+) -> dict[str, float]:
+    """SQL 侧计算数值列合计（截断后仍能与真实总额对账）。
+
+    只对 DB-API 判定为 NUMBER 的列求和；任何失败都回退为空字典，
+    展示层再退化为「仅展示行求和」并明确提示。
+    """
+    numeric = [str(item[0]) for item in description if len(item) > 1 and _is_numeric_type(item[1])]
+    if not numeric:
+        return {}
+    selection = ", ".join(
+        f"SUM({quote_ident(column)}) AS {quote_ident(column)}" for column in numeric
+    )
+    try:
+        row = connection.execute(f"SELECT {selection} FROM (\n{sql}\n) AS __agg").fetchone()
+    except Exception:  # 冗余聚合失败不影响主结果
+        return {}
+    if row is None:
+        return {}
+    totals: dict[str, float] = {}
+    for column, value in zip(numeric, row, strict=False):
+        if value is None:
+            continue
+        try:
+            totals[column] = round(float(value), decimals)
+        except (TypeError, ValueError):  # pragma: no cover - SUM 结果必然可转 float
+            continue
+    return totals
+
+
+def _is_numeric_type(type_code: Any) -> bool:
+    """DB-API 类型码是否为数值（DuckDB NUMBER 覆盖整数/浮点/DECIMAL）。"""
+    try:
+        return type_code == duckdb.NUMBER
+    except Exception:  # pragma: no cover - 类型码实现差异兜底
+        return False
 
 
 def _is_interrupt(exc: Exception) -> bool:

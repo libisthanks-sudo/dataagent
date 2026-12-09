@@ -124,7 +124,12 @@ class TableProfileData:
 
 @dataclass(slots=True)
 class ExecutionStepResult:
-    """执行器单步结果（结果必然已截断，原始数据行不进入上下文）。"""
+    """执行器单步结果（rows 可能被展示层截断，原始数据行不进入上下文）。
+
+    ``row_count`` / ``total_rows`` 都是**截断前的真实行数**，与
+    ``len(rows)``（实际展示行数）分离；``aggregates`` 是 SQL 侧对数值列的
+    合计，供截断后的结论与证据表对账。
+    """
 
     step_id: str
     sql: str
@@ -136,6 +141,10 @@ class ExecutionStepResult:
     status: str = "succeeded"  # succeeded / failed / timeout / skipped
     error: str | None = None
     step_type: str = ""
+    # 截断前真实行数（与 row_count 同义，显式命名便于展示层对账）
+    total_rows: int = 0
+    # SQL 聚合的数值列合计（仅聚合步骤、且结果被截断时计算）
+    aggregates: dict[str, float] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -249,6 +258,8 @@ class AttributionResult:
     recommended_dimension: str | None = None
     period_count: int = 0
     metric_kind: str = "summable"
+    # 过滤后周期数 < 2：无法构成时间对比，已降级为截面分析（不得当作变化贡献）
+    degraded: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -261,6 +272,7 @@ class AttributionResult:
             "recommended_dimension": self.recommended_dimension,
             "period_count": self.period_count,
             "metric_kind": self.metric_kind,
+            "degraded": self.degraded,
         }
 
 

@@ -178,6 +178,107 @@ def test_compare_with_single_period_degrades_to_cross_section() -> None:
     assert "group_agg" in [step.type for step in result.plan.steps]
 
 
+def test_drilldown_inherits_metric_context_when_not_named() -> None:
+    """回归高 2：未点名指标时继承会话指标（订单数），不静默换成收入。"""
+    dataset = build_dataset_profile(sales_profile_dict())
+    result = _planner().build(
+        "渠道里什么产品掉的",
+        dataset,
+        filters=[{"column": "区域", "op": "eq", "value": "华东"}],
+        metric_context="订单数",
+    )
+    assert result.plan.intent == "attribution"
+    attribute = next(step for step in result.plan.steps if step.type == "attribute")
+    assert attribute.metric == "订单数"
+
+
+def test_drilldown_keeps_non_additive_metric_with_explicit_warning() -> None:
+    """回归高 2：继承的均值指标不得被替换成别的指标，且明确提示不可加。"""
+    dataset = build_dataset_profile(sales_profile_dict())
+    result = _planner().build(
+        "渠道里什么产品掉的",
+        dataset,
+        filters=[{"column": "区域", "op": "eq", "value": "华东"}],
+        metric_context="单价",
+    )
+    types = [step.type for step in result.plan.steps]
+    assert "attribute" not in types
+    assert types[-1] == "drilldown"
+    drilldown = result.plan.steps[-1]
+    assert drilldown.metric == "单价"
+    assert drilldown.aggregation == "avg"
+    assert any("不满足可加性" in note for note in result.notes)
+    from app.domain.execution import ExecutionServiceImpl
+
+    ExecutionServiceImpl(Settings(database_url="sqlite:///:memory:")).validate(
+        result.plan.model_dump(mode="json"), sales_profile_dict()
+    )
+
+
+def test_change_question_does_not_inherit_time_filter() -> None:
+    """回归高 3：归因追问不继承「上月」筛选，否则上一周期为空。"""
+    dataset = build_dataset_profile(sales_profile_dict())
+    result = _planner().build(
+        "其中各区域为什么变化",
+        dataset,
+        filters=[{"column": "月份", "op": "eq", "value": "2026-04"}],
+        metric_context="收入",
+    )
+    filters = [step.condition for step in result.plan.steps if step.type == "filter"]
+    assert all(condition.column != "月份" for condition in filters)
+    assert [step.type for step in result.plan.steps if step.type != "filter"] == [
+        "anomaly_detect",
+        "attribute",
+    ]
+    assert any("时间筛选未继承" in note for note in result.notes)
+
+
+def test_colloquial_change_drilldown_drops_time_filter_and_keeps_attribution() -> None:
+    """「掉的」等口语变化词也要识别为归因追问，不能退化成普通问数。"""
+    dataset = build_dataset_profile(sales_profile_dict())
+    result = _planner().build(
+        "其中什么产品掉的",
+        dataset,
+        filters=[{"column": "月份", "op": "eq", "value": "2026-04"}],
+        metric_context="收入",
+    )
+    types = [step.type for step in result.plan.steps]
+    assert "attribute" in types
+    assert all(
+        step.condition.column != "月份" for step in result.plan.steps if step.type == "filter"
+    )
+    assert any("时间筛选未继承" in note for note in result.notes)
+
+
+def test_plain_drilldown_still_inherits_time_filter() -> None:
+    """非「变化」类追问继续继承时间筛选（上一轮的口径就是本月子集）。"""
+    dataset = build_dataset_profile(sales_profile_dict())
+    plan = (
+        _planner()
+        .build(
+            "其中各渠道的收入",
+            dataset,
+            filters=[{"column": "月份", "op": "eq", "value": "2026-04"}],
+        )
+        .plan
+    )
+    assert plan.steps[0].type == "filter"
+    assert plan.steps[0].condition.column == "月份"
+
+
+def test_guided_attribution_drops_inherited_time_filter() -> None:
+    dataset = build_dataset_profile(sales_profile_dict())
+    result = _planner().build_guided(
+        "anomaly_attribution",
+        dataset,
+        filters=[{"column": "月份", "op": "eq", "value": "2026-04"}],
+    )
+    assert all(
+        step.condition.column != "月份" for step in result.plan.steps if step.type == "filter"
+    )
+    assert any("时间筛选未继承" in note for note in result.notes)
+
+
 def test_insight_on_ratio_metric_keeps_metric_and_skips_attribution() -> None:
     dataset = build_dataset_profile(sales_profile_dict())
     result = _planner().build("为什么利润率下降了", dataset)

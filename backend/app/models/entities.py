@@ -156,6 +156,8 @@ class ChatSession(Base):
     preview_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     # 多轮上下文：已应用的 filter 栈（drilldown 在其上追加）
     filters: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+    # 多轮上下文：上一轮分析的指标（未点名指标时继承，禁止静默换指标）
+    metric_context: Mapped[str | None] = mapped_column(String(255), nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now
