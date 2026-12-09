@@ -195,6 +195,9 @@ def is_id_name(column_name: str) -> bool:
         return False
     if _ID_TOKEN_PATTERN.search(name):
         return True
+    # 中文列名常直接拼接 ID（如「客户ID」「订单id」）
+    if name.endswith("id") and len(name) <= 20:
+        return True
     return any(word in name for word in _ID_WORDS)
 
 
