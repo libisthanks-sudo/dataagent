@@ -69,6 +69,7 @@
 
 - SQLite 单写者：写事务在进程内串行化；并发上升或跨进程部署应切 Postgres（一条配置切换）。
 - LLM 用量为字符估算 token（MVP 不引入 tokenizer），偏保守；真实计费以供应商账单为准。
-- 压测文件为 CSV（DuckDB 原生读取最快路径）；P0 已记录 50 万行 xlsx 解析在 5s SLO 边界，
-  大 xlsx 仍建议走 calamine。
+- 压测文件为 CSV（DuckDB 原生读取最快路径）；P0 已记录 50 万行 xlsx 解析在 5s SLO 边界。
+  LIBI-15 起默认解析器改为 fastexcel（Arrow 列式），高密度 ~50MB xlsx 解析降至 5s 内
+  （见 README 基准与 PR 证据）。
 - 审计表 append-only 触发器目前为 SQLite 实现；切换 Postgres 时需同步迁移触发器。

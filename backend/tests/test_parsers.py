@@ -12,7 +12,7 @@ from app.domain.ingestion.parsers import create_workbook_parser
 from app.errors import ParseError
 from tests.helpers import write_multi_sheet_workbook
 
-PARSER_MODES = ["openpyxl", "calamine"]
+PARSER_MODES = ["openpyxl", "calamine", "fastexcel"]
 
 
 @pytest.mark.parametrize("mode", PARSER_MODES)

@@ -371,3 +371,64 @@ def test_insight_on_ratio_metric_keeps_metric_and_skips_attribution() -> None:
 
     service = ExecutionServiceImpl(Settings(database_url="sqlite:///:memory:"))
     service.validate(result.plan.model_dump(mode="json"), sales_profile_dict())
+
+
+# ---------------------------------------------------------------------------
+# B2：绝对年月必须落成筛选；不存在/不支持的周期给出可纠正提示
+# ---------------------------------------------------------------------------
+
+
+def test_absolute_month_generates_filter() -> None:
+    plan = _build("2026-02各区域收入")
+    assert [step.type for step in plan.steps] == ["filter", "group_agg", "sort"]
+    condition = plan.steps[0].condition
+    assert condition.column == "月份"
+    assert condition.op == "eq"
+    assert condition.value == "2026-02"
+
+
+def test_chinese_absolute_month_generates_filter() -> None:
+    plan = _build("2026年2月各区域收入")
+    assert plan.steps[0].type == "filter"
+    assert plan.steps[0].condition.value == "2026-02"
+
+
+def test_absolute_month_out_of_range_is_correctable() -> None:
+    import pytest
+
+    from app.errors import PlanGenerationError
+
+    with pytest.raises(PlanGenerationError) as exc_info:
+        _build("2025-12各区域收入")
+    message = str(exc_info.value)
+    assert "2025-12" in message
+    # 列出可用周期（画像 2026-01 ~ 2026-04）
+    assert "2026-01" in message and "2026-04" in message
+
+
+def test_invalid_month_is_rejected() -> None:
+    import pytest
+
+    from app.errors import PlanGenerationError
+
+    with pytest.raises(PlanGenerationError) as exc_info:
+        _build("2026-13各区域收入")
+    assert "不合法" in str(exc_info.value)
+
+
+def test_absolute_year_generates_filter() -> None:
+    plan = _build("2026年各区域收入")
+    assert plan.steps[0].type == "filter"
+    condition = plan.steps[0].condition
+    assert condition.column == "月份"
+    assert condition.op == "in"
+    assert condition.value[0] == "2026-01"
+    assert condition.value[-1] == "2026-12"
+
+
+def test_absolute_month_with_change_question_is_not_silent() -> None:
+    dataset = build_dataset_profile(sales_profile_dict())
+    result = _planner().build("2026-02收入为什么下降", dataset)
+    # 变化类问题需要多周期对照，不追加单月筛选，但必须明确告知已识别到该周期
+    assert any("2026-02" in note for note in result.notes)
+    assert "anomaly_detect" in [step.type for step in result.plan.steps]

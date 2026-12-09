@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from datetime import date, timedelta
 from typing import Any
 
 from app.config import Settings
@@ -61,7 +62,17 @@ _CARRY_HINTS = ("其中", "里面", "里", "继续", "再按", "下钻", "细分
 _INNER_CARRY = re.compile(r"(?<=[0-9A-Za-z])内(?!部|容)")
 _DELTA_HINTS = ("掉", "降", "跌", "涨", "变化", "下滑", "下跌", "增长")
 _TOP_PATTERN = re.compile(r"(?:top|前)\s*(\d{1,3})", re.IGNORECASE)
+# 绝对年月：2026-11 / 2026/11 / 2026年11月 / 2026年11月份
+_ABSOLUTE_MONTH = re.compile(r"(?<!\d)(\d{4})\s*[-/年]\s*(\d{1,2})\s*月?(?:份)?(?!\d)")
+# 仅年份：2026年（不能是「2026年11月」的一部分）
+_ABSOLUTE_YEAR = re.compile(r"(?<!\d)(\d{4})\s*年(?!\s*\d{1,2}\s*月)")
 _MISSING_PERIODS_NOTE = "该文件缺少历史周期，无法做时间异动，以下为截面分布分析"
+_MONTH_STORED_FORMATS = {
+    "YYYY-MM": lambda year, month: f"{year:04d}-{month:02d}",
+    "YYYY/M": lambda year, month: f"{year:04d}/{month}",
+    "中文年月": lambda year, month: f"{year}年{month}月",
+    "YYYYMM": lambda year, month: f"{year:04d}{month:02d}",
+}
 
 
 @dataclass(slots=True)
@@ -69,6 +80,15 @@ class TemplatePlanResult:
     plan: AnalysisPlan
     notes: list[str] = field(default_factory=list)
     degraded_reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _AbsolutePeriod:
+    """问题中点名的绝对年/月（month=None 表示仅年份）。"""
+
+    year: int
+    month: int | None
+    text: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +115,27 @@ class TemplatePlanner:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
 
+    def absolute_period_filter_for(
+        self, question: str, dataset: DatasetProfile
+    ) -> FilterCondition | None:
+        """问题点名绝对年/月时返回应生成的时间筛选（无则 None）。
+
+        供 LLM 路径做确定性兜底：LLM 计划里缺少该周期的筛选时，编排层会
+        回退到规则模板，保证「绝不静默聚合全量」。
+        """
+        text = str(question or "").strip()
+        period = _absolute_period(text)
+        if period is None:
+            return None
+        table = self._pick_table(text, dataset)
+        time_column = self._pick_time_column(table)
+        if time_column is None:
+            raise PlanGenerationError(
+                f"无法识别时间列，无法按「{period.text}」筛选；"
+                "请确认文件中包含日期/月份列，或改用不带时间的问法。"
+            )
+        return _absolute_period_filter(period, time_column)
+
     # ==================================================================
     # 规则计划生成（LLM 降级路径）
     # ==================================================================
@@ -115,6 +156,23 @@ class TemplatePlanner:
         time_column = self._pick_time_column(table)
         dimensions = self._pick_dimensions(text, table, time_column)
 
+        # 绝对年月（如「2026-11各区域收入」）：必须落成时间筛选；周期不存在或
+        # 无法按该粒度筛选时给出可纠正提示（绝不静默聚合全量）。
+        absolute_period = _absolute_period(text)
+        absolute_filter: FilterCondition | None = None
+        if absolute_period is not None:
+            if time_column is None:
+                raise PlanGenerationError(
+                    f"无法识别时间列，无法按「{absolute_period.text}」筛选；"
+                    "请确认文件中包含日期/月份列，或改用「各区域收入」这类不带时间的问法。"
+                )
+            absolute_filter = _absolute_period_filter(absolute_period, time_column)
+            if _is_change_question(text) or any(hint in text for hint in _COMPARE_HINTS):
+                notes.append(
+                    f"已识别时间「{absolute_period.text}」，但异动/归因/周期对比需要多个周期对照，"
+                    f"本次按全部历史周期分析；如需只看该周期，请问「{absolute_period.text}各区域收入」。"
+                )
+
         steps: list[object] = []
         step_index = 1
 
@@ -133,6 +191,10 @@ class TemplatePlanner:
         # 这样归因/下钻与后续轮次共享同一份可回放的筛选上下文。
         for condition in self._mentioned_value_filters(text, table, inherited):
             steps.append(FilterStep(id=next_id(), type="filter", condition=condition))
+        # 绝对年月筛选：问数/下钻直接生效；变化类问题已在上方给出显式说明，
+        # 不再追加时间筛选（否则只剩 1 个周期，无法构成对照）。
+        if absolute_filter is not None and not _is_change_question(text):
+            steps.append(FilterStep(id=next_id(), type="filter", condition=absolute_filter))
 
         # 1) 多轮追问：已有筛选上下文 + 下钻措辞 → 在已筛选子集上继续分解。
         # 若继承筛选被全部丢弃（只有时间筛选且本轮是「变化」追问），则交给
@@ -219,7 +281,7 @@ class TemplatePlanner:
         # 4) 问数 S1：相对时间筛选 → 分组聚合 → 排序
         # 计数类问题（metric 为 None）同样要保留「上月」等相对时间筛选，
         # 否则统计的是全部历史行数。
-        if time_column is not None:
+        if time_column is not None and absolute_filter is None:
             period_value = self._relative_period(text, time_column)
             if period_value is not None:
                 steps.append(
@@ -856,6 +918,196 @@ class TemplatePlanner:
 def _is_change_question(text: str) -> bool:
     """是否为「变化/为什么」类问题（含口语化的「掉的/降的」）。"""
     return any(hint in text for hint in (*_INSIGHT_HINTS, *_DELTA_HINTS))
+
+
+# ---------------------------------------------------------------------------
+# 绝对年/月解析（B2）
+# ---------------------------------------------------------------------------
+
+
+def _absolute_period(text: str) -> _AbsolutePeriod | None:
+    """解析问题中的显式年月（2026-11 / 2026年11月）或年份（2026年）。"""
+    month_match = _ABSOLUTE_MONTH.search(text)
+    if month_match is not None:
+        return _AbsolutePeriod(
+            year=int(month_match.group(1)),
+            month=int(month_match.group(2)),
+            text=month_match.group(0).strip(),
+        )
+    year_match = _ABSOLUTE_YEAR.search(text)
+    if year_match is not None:
+        return _AbsolutePeriod(year=int(year_match.group(1)), month=None, text=year_match.group(0))
+    return None
+
+
+def _absolute_period_filter(period: _AbsolutePeriod, time_column: ColumnInfo) -> FilterCondition:
+    """把绝对周期转成时间筛选；周期不存在/粒度不支持时抛出可纠正错误。"""
+    temporal = time_column.temporal
+    granularity = str(temporal.get("granularity") or "")
+    fmt = str(temporal.get("format") or "")
+    min_value = str(temporal.get("min") or "")
+    max_value = str(temporal.get("max") or "")
+    available = _available_periods(time_column)
+
+    if period.month is not None and not 1 <= period.month <= 12:
+        raise PlanGenerationError(
+            f"时间「{period.text}」中的月份 {period.month} 不合法（应为 1–12）；{available}"
+        )
+    if not min_value or not max_value:
+        raise PlanGenerationError(
+            f"时间列「{time_column.name}」没有可用的时间范围，无法按「{period.text}」筛选；{available}"
+        )
+
+    if period.month is not None:
+        month_key = f"{period.year:04d}-{period.month:02d}"
+        if granularity == "year":
+            raise PlanGenerationError(
+                f"时间列「{time_column.name}」只有年粒度，无法按「{period.text}」的月份筛选；{available}"
+            )
+        if granularity not in {"month", "day", "week"}:
+            raise PlanGenerationError(
+                f"时间列「{time_column.name}」的粒度（{granularity or '未知'}）"
+                f"无法按月份「{period.text}」筛选；{available}"
+            )
+        if not min_value[:7] <= month_key <= max_value[:7]:
+            raise PlanGenerationError(
+                f"未识别到时间「{period.text}」：该周期不在数据范围内；{available}"
+            )
+        if granularity in {"day", "week"}:
+            condition = _month_range_filter(period, time_column, fmt)
+            if condition is not None:
+                return condition
+            raise PlanGenerationError(
+                f"时间列「{time_column.name}」的格式（{fmt or '未知'}）"
+                f"无法按月份「{period.text}」筛选；{available}"
+            )
+        formatter = _MONTH_STORED_FORMATS.get(fmt)
+        if formatter is not None and time_column.dtype != "datetime":
+            return FilterCondition(
+                column=time_column.name, op="eq", value=formatter(period.year, period.month)
+            )
+        condition = _month_range_filter(period, time_column, fmt)
+        if condition is not None:
+            return condition
+        raise PlanGenerationError(
+            f"时间列「{time_column.name}」的格式（{fmt or '未知'}）无法按月份"
+            f"「{period.text}」筛选；{available}"
+        )
+
+    # 仅年份
+    if not min_value[:4] <= f"{period.year:04d}" <= max_value[:4]:
+        raise PlanGenerationError(
+            f"未识别到时间「{period.text}」：该年份不在数据范围内；{available}"
+        )
+    if granularity == "year":
+        if time_column.dtype != "datetime" and fmt in {"YYYY", "YYYY年"}:
+            value = f"{period.year}年" if fmt == "YYYY年" else f"{period.year:04d}"
+            return FilterCondition(column=time_column.name, op="eq", value=value)
+    elif granularity == "month" and time_column.dtype != "datetime":
+        formatter = _MONTH_STORED_FORMATS.get(fmt)
+        if formatter is not None:
+            # 用 12 个月的枚举避免月份宽度不一致（如 2026/1、2026年12月）的排序问题
+            return FilterCondition(
+                column=time_column.name,
+                op="in",
+                value=[formatter(period.year, month) for month in range(1, 13)],
+            )
+    if granularity in {"month", "day", "week"} or time_column.dtype == "datetime":
+        if time_column.dtype == "datetime" or fmt in {"datetime", "ISO_DATETIME", "YYYY-MM-DD"}:
+            return FilterCondition(
+                column=time_column.name,
+                op="between",
+                value=[f"{period.year:04d}-01-01", f"{period.year:04d}-12-31 23:59:59.999999"],
+            )
+        if fmt == "YYYYMMDD":
+            return FilterCondition(
+                column=time_column.name,
+                op="between",
+                value=[f"{period.year:04d}0101", f"{period.year:04d}1231"],
+            )
+    raise PlanGenerationError(
+        f"时间列「{time_column.name}」的粒度/格式（{granularity}/{fmt or '未知'}）"
+        f"无法按年份「{period.text}」筛选；{available}"
+    )
+
+
+def _month_range_filter(
+    period: _AbsolutePeriod, time_column: ColumnInfo, fmt: str
+) -> FilterCondition | None:
+    """把「YYYY-MM」转成可比较的闭区间；仅支持字典序可靠的格式。"""
+    if period.month is None:  # pragma: no cover - 调用方已保证
+        return None
+    low_date, high_date = _month_bounds(period.year, period.month)
+    if time_column.dtype == "datetime" or fmt in {"datetime", "ISO_DATETIME", "YYYY-MM-DD"}:
+        return FilterCondition(
+            column=time_column.name,
+            op="between",
+            value=[low_date.isoformat(), f"{high_date.isoformat()} 23:59:59.999999"],
+        )
+    if fmt == "YYYYMMDD":
+        low = f"{period.year:04d}{period.month:02d}01"
+        high = f"{period.year:04d}{period.month:02d}{high_date.day:02d}"
+        return FilterCondition(column=time_column.name, op="between", value=[low, high])
+    if fmt == "excel_serial":
+        return FilterCondition(
+            column=time_column.name,
+            op="between",
+            value=[_excel_serial(low_date), _excel_serial(high_date)],
+        )
+    # YYYY/M/D、M/D/YYYY、中文年月日 等格式的日/月宽度不固定，
+    # 字符串 BETWEEN 会误伤（如「11月9日」>「11月30日」），宁可给出可纠正提示。
+    return None
+
+
+def _month_bounds(year: int, month: int) -> tuple[date, date]:
+    first = date(year, month, 1)
+    next_month = date(year + (month == 12), month % 12 + 1, 1)
+    return first, next_month - timedelta(days=1)
+
+
+def _excel_serial(day: date) -> int:
+    return (day - date(1899, 12, 30)).days
+
+
+def _month_sequence(min_value: str, max_value: str) -> list[str]:
+    try:
+        start_year, start_month = (int(part) for part in min_value.split("-")[:2])
+        end_year, end_month = (int(part) for part in max_value.split("-")[:2])
+    except (TypeError, ValueError):
+        return []
+    periods: list[str] = []
+    year, month = start_year, start_month
+    while (year, month) <= (end_year, end_month) and len(periods) < 240:
+        periods.append(f"{year:04d}-{month:02d}")
+        year, month = (year + 1, 1) if month == 12 else (year, month + 1)
+    return periods
+
+
+def _available_periods(time_column: ColumnInfo) -> str:
+    """可纠正提示：列出画像中可用的时间范围/周期。"""
+    temporal = time_column.temporal
+    min_value = str(temporal.get("min") or "")
+    max_value = str(temporal.get("max") or "")
+    granularity = str(temporal.get("granularity") or "")
+    count = temporal.get("period_count")
+    if not min_value or not max_value:
+        return "该时间列没有可用的时间范围"
+    if granularity == "month":
+        periods = _month_sequence(min_value, max_value)
+        if periods and len(periods) <= 12:
+            return f"可用周期：{'、'.join(periods)}"
+        if periods:
+            shown = "、".join(periods[-12:])
+            total = count or len(periods)
+            return f"可用周期：{shown} 等共 {total} 个周期（{min_value} ~ {max_value}）"
+    label = {
+        "year": "年",
+        "month": "月",
+        "day": "天",
+        "week": "周",
+        "quarter": "季度",
+    }.get(granularity, granularity or "未知")
+    return f"数据时间范围：{min_value} ~ {max_value}（{label}粒度，共 {count or '?'} 个周期）"
 
 
 def _has_carry_hint(text: str, table: TableInfo | None = None) -> bool:

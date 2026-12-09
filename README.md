@@ -94,7 +94,7 @@ docker run -p 8000:8000 -v dataagent-data:/data \
 | `DATABASE_URL` | `sqlite:///./var/dataagent.db` | 元数据库；换 Postgres 仅改连接串 + 迁移 |
 | `STORAGE_DIR` | `./var/storage` | 原始文件与 Parquet 快照目录 |
 | `MAX_UPLOAD_BYTES` | `52428800` | 上传大小上限（50MB） |
-| `XLSX_PARSER` | `auto` | `auto` / `openpyxl` / `calamine`（auto 优先 calamine） |
+| `XLSX_PARSER` | `auto` | `auto` / `fastexcel` / `calamine` / `openpyxl`（auto 优先 fastexcel，缺失时回退 calamine/openpyxl） |
 | `PROFILE_FULL_LIMIT` | `100000` | ≤ 该行数全量画像 |
 | `PROFILE_HYBRID_SAMPLE` | `50000` | > 该阈值时额外均匀抽样行数 |
 | `INFER_SAMPLE_ROWS` | `10000` | 类型推断采样行数 |
@@ -120,7 +120,7 @@ docker run -p 8000:8000 -v dataagent-data:/data \
 
 - **工程骨架**：monorepo、`domain/interfaces.py` 接口锚点、模块单向依赖校验、CI（ruff + pytest + 前端构建）、Docker 单容器。
 - **REST 契约冻结**：`docs/api.md`（认证 / 数据集 / 画像；会话与洞察接口面已冻结待 P1/P2 实现）。
-- **Ingestion**：openpyxl(read_only) / calamine 可插拔 xlsx 解析（多 Sheet、标题行与表头识别、类型推断）、DuckDB CSV 引擎（UTF-8/UTF-8 BOM/GB18030）、DuckDB 建表 + Parquet 快照、本地上传校验与明确报错。
+- **Ingestion**：fastexcel（calamine Rust 内核，Arrow 列式）/ calamine / openpyxl 可插拔 xlsx 解析（多 Sheet、标题行与表头识别、类型推断）、DuckDB CSV 引擎（UTF-8/UTF-8 BOM/GB18030）、Parquet 快照、本地上传校验与明确报错。
 - **Semantics 列画像**：`semantic_type` / `dtype` / 时间格式与粒度 / 枚举值 / 数值统计 / `metric_kind` / 业务同义词；≤10 万行全量，更大按「前 10 万行 + 均匀抽样」并标注置信度。
 - **Platform 基础**：bcrypt + 会话 Cookie 登录（`AuthProvider` 预留 SSO/OIDC）、`check_access` 文件级 ACL 单一强制点、append-only 审计、进程内缓存。
 - **前端**：登录页、数据集管理页、拖拽上传、画像「已就绪」卡片（语义标签 / 枚举 / 指标口径 / 同义词 / 采样置信度）。
@@ -171,9 +171,10 @@ python scripts/bench_upload.py --file /path/to/real.xlsx --json
 | --- | --- | --- | --- | --- |
 | CSV | 300,000 × 11 | 30.9MB | **0.51s** | DuckDB CSV |
 | xlsx | 100,000 × 11 | 7.1MB | **1.24s** | calamine |
-| xlsx（产品上限行数） | 500,000 × 11 | 35.5MB | **4.96–5.03s** | calamine |
+| xlsx（产品上限行数） | 500,000 × 11 | 35.5MB | **3.09–3.36s** | fastexcel |
+| xlsx（高密度 50MB） | 440,000 × 16 | 49.8MB | **3.54–3.56s** | fastexcel |
 
-50MB SLO 的瓶颈在 xlsx 单元格解析（openpyxl 慢一个数量级，默认已用 calamine）。500k 行合成基准含 550 万单元格与高基数文本，落在 5s 边界；CSV 与常规密度 xlsx 明显低于目标。解析器接口可插拔（openpyxl / calamine），后续可在不改上层的前提下替换更快的实现。
+50MB SLO 的瓶颈在 xlsx 单元格解析（openpyxl 慢一个数量级）。默认解析器 fastexcel 直接读取为 Arrow 列式数据，跳过逐单元格 Python 转换；同一 49.8MB / 440k 行 / 16 列文件在原 calamine 行流路径实测 7.55–8.43s，fastexcel 路径 3.54–3.56s。解析器接口可插拔（fastexcel / calamine / openpyxl），后续可在不改上层的前提下替换更快的实现。
 
 ### P3 压测与验收自检
 

@@ -278,7 +278,7 @@
 {
   "generated_at": "2026-12-09T06:00:03Z",
   "duration_ms": 1870,
-  "parser": "calamine",
+  "parser": "fastexcel",
   "file_type": "xlsx",
   "total_rows": 119000,
   "encoding": null,
@@ -293,14 +293,14 @@
       "extra_cells": 0,
       "hidden": false,
       "warnings": ["列「收入」有 2/119000 个值无法解析为 float，已置空（示例：N/A）"],
-      "parser": "calamine"
+      "parser": "fastexcel"
     }
   ],
   "warnings": ["已跳过 1 个空行"]
 }
 ```
 
-> 解析器可插拔：`openpyxl`（流式）/ `calamine`（Rust，默认自动选择）；CSV 走 DuckDB `read_csv_auto`。
+> 解析器可插拔：`fastexcel`（calamine Rust 内核 + Arrow 列式，默认自动选择）/ `calamine`（行流）/ `openpyxl`（流式）；CSV 走 DuckDB `read_csv_auto`。
 > 转换失败率 > 20% 时上传直接失败（`FILE_PARSE_FAILED`），低于阈值则逐列告警并将脏值置空。
 
 ---

@@ -128,9 +128,10 @@ class PresentationServiceImpl(PresentationService):
 
         if metadata:
             info = workbook.create_sheet("会话说明")
-            info.append(["项目", "值"])
+            _append_row(info, ["项目", "值"])
             for key, value in metadata.items():
-                info.append([str(key), str(value)])
+                # 元数据（如用户可控的会话标题）同样按不可信文本写入
+                _append_row(info, [str(key), str(value)])
             info.column_dimensions["A"].width = 20
             info.column_dimensions["B"].width = 80
             for cell in info[1]:
@@ -141,11 +142,11 @@ class PresentationServiceImpl(PresentationService):
             sheet_title = _sheet_title(str(title), used_titles)
             worksheet = workbook.create_sheet(sheet_title)
             columns = result.columns or (list(result.rows[0]) if result.rows else [])
-            worksheet.append(columns)
+            _append_row(worksheet, columns)
             for cell in worksheet[1]:
                 cell.font = Font(bold=True)
             for row in result.rows:
-                worksheet.append([_cell_value(row.get(column)) for column in columns])
+                _append_row(worksheet, [_cell_value(row.get(column)) for column in columns])
             for index, column in enumerate(columns, start=1):
                 worksheet.column_dimensions[get_column_letter(index)].width = min(
                     40, max(12, len(str(column)) + 4)
@@ -519,6 +520,24 @@ def _cell_value(value: Any) -> Any:
     if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
         return None
     return value
+
+
+# CWE-1236：以 = + - @ 或控制字符开头的文本会被 Excel 解释为公式/特殊输入。
+_FORMULA_RISK_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _append_row(worksheet: Any, values: list[Any]) -> None:
+    """写入一行；对可能被 Excel 当成公式的文本强制标记为字符串类型。
+
+    openpyxl 的 ``Cell.value`` 会把 ``=`` 开头的字符串自动识别为公式
+    （``data_type='f'``）；这里在 append 之后把该单元格改回文本类型，
+    保留原始取值同时确保下载方打开时不会执行公式。
+    """
+    worksheet.append(values)
+    row_index = worksheet.max_row
+    for column_index, value in enumerate(values, start=1):
+        if isinstance(value, str) and value.startswith(_FORMULA_RISK_PREFIXES):
+            worksheet.cell(row=row_index, column=column_index).data_type = "s"
 
 
 # ---------------------------------------------------------------------------

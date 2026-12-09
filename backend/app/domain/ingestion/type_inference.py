@@ -312,6 +312,76 @@ def coerce_column_to_arrow(
         return _coerce_slow(column, values)
 
 
+def coerce_arrow_column(
+    column: InferredColumn, array: pa.Array
+) -> tuple[pa.Array, int, int, list[str]]:
+    """列式读取路径的类型规整：直接复用 Arrow 数据或做整列安全转换。
+
+    只有当源 Arrow 类型与推断类型族一致、或存在无损的整列转换时才走
+    向量化快路径；字符串里的脏值（如「1,234」「不是数字」）会让整列
+    cast 失败，此时回退到逐值转换并按旧口径精确统计失败。
+    """
+    kind = column.kind
+    target = KIND_TO_ARROW[kind]
+    if pa.types.is_null(array.type):
+        return pa.nulls(len(array), target), 0, 0, []
+    if _arrow_kind_matches(kind, array.type):
+        try:
+            return _cast_arrow(array, target), 0, 0, []
+        except _ARROW_ERRORS:
+            pass
+    elif _arrow_cast_allowed(kind, array.type):
+        try:
+            converted = _cast_arrow(array, target)
+            if kind == "float" and _has_non_finite(converted):
+                raise pa.ArrowInvalid("包含非有限数值")
+            return converted, 0, 0, []
+        except _ARROW_ERRORS:
+            pass
+    return coerce_column_to_arrow(column, array.to_pylist())
+
+
+def _arrow_kind_matches(kind: DType, arrow_type: pa.DataType) -> bool:
+    if kind == "string":
+        return pa.types.is_string(arrow_type) or pa.types.is_large_string(arrow_type)
+    if kind == "int":
+        return pa.types.is_integer(arrow_type)
+    if kind == "float":
+        return pa.types.is_floating(arrow_type)
+    if kind == "bool":
+        return pa.types.is_boolean(arrow_type)
+    if kind == "datetime":
+        return pa.types.is_timestamp(arrow_type) or pa.types.is_date(arrow_type)
+    return False
+
+
+def _arrow_cast_allowed(kind: DType, arrow_type: pa.DataType) -> bool:
+    if pa.types.is_null(arrow_type):
+        return True
+    if kind in {"int", "float"}:
+        return (
+            pa.types.is_integer(arrow_type)
+            or pa.types.is_floating(arrow_type)
+            or pa.types.is_string(arrow_type)
+            or pa.types.is_large_string(arrow_type)
+        )
+    if kind == "datetime":
+        return pa.types.is_timestamp(arrow_type) or pa.types.is_date(arrow_type)
+    return False
+
+
+def _cast_arrow(array: pa.Array, target: pa.DataType) -> pa.Array:
+    if array.type == target:
+        return array
+    return array.cast(target, safe=True)
+
+
+def _has_non_finite(array: pa.Array) -> bool:
+    import pyarrow.compute as pc
+
+    return bool(pc.any(pc.is_nan(array)).as_py() or pc.any(pc.is_inf(array)).as_py())
+
+
 def _bulk_arrow_array(column: InferredColumn, values: Sequence[Any]) -> pa.Array:
     kind = column.kind
     non_null = [value for value in values if value is not None]
@@ -393,6 +463,7 @@ __all__ = [
     "KIND_TO_DUCKDB",
     "InferredColumn",
     "build_arrow_table",
+    "coerce_arrow_column",
     "coerce_column_to_arrow",
     "coerce_value",
     "infer_column",

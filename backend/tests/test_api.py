@@ -63,7 +63,7 @@ def test_upload_and_profile_flow(auth_client: TestClient, tmp_path: Path) -> Non
     assert dataset["row_count"] == 8
     assert dataset["table_count"] == 1
     assert dataset["tables"][0]["columns"][0]["name"] == "月份"
-    assert dataset["parse_report"]["parser"] == "openpyxl"
+    assert dataset["parse_report"]["parser"] == "fastexcel"
 
     profile = body["profile"]
     assert profile["dataset_id"] == dataset["id"]

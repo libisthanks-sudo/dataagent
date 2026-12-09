@@ -678,3 +678,96 @@ def test_export_only_plan_reports_exported_rows_and_share_hides_detail(app, sale
     assert all(item["output_summary"]["rows"] == [] for item in export_traces)
     # 计划与 SQL 仍可审计（只移除原始数据行，不移除轨迹元数据）
     assert all(item["sql"] for item in export_traces)
+
+
+def test_describe_table_does_not_sum_averages_or_ratios() -> None:
+    """M5：均值/比率指标不展示可加「合计」，口径说明不可加总。"""
+    from app.domain.execution.plan import parse_plan
+    from app.domain.interfaces import ExecutionStepResult
+    from app.domain.orchestrator.service import _describe_table
+
+    def _plan(column: str, function: str):
+        return parse_plan(
+            {
+                "table": "销售明细",
+                "steps": [
+                    {
+                        "id": "step_1",
+                        "type": "group_agg",
+                        "dimensions": ["区域"],
+                        "metrics": [{"column": column, "function": function}],
+                    }
+                ],
+            }
+        )
+
+    rows = [
+        {"区域": "华东", "单价_avg": 100.0, "利润率_avg": 0.12},
+        {"区域": "华南", "单价_avg": 100.0, "利润率_avg": 0.06},
+    ]
+    result = ExecutionStepResult(
+        step_id="step_1",
+        sql="",
+        rows=rows,
+        row_count=2,
+        truncated=False,
+        duration_ms=1,
+        columns=["区域", "单价_avg", "利润率_avg"],
+        step_type="group_agg",
+    )
+
+    price_text = _describe_table("各区域单价", result, _plan("单价", "avg"))
+    assert "合计" not in price_text
+    assert "不可加总" in price_text
+
+    ratio_text = _describe_table("各区域利润率", result, _plan("利润率", "avg"))
+    assert "合计" not in ratio_text
+    assert "不可加总" in ratio_text
+
+    # 可加指标仍然给出合计（口径不回归）
+    additive_rows = [{"区域": "华东", "收入_sum": 100.0}, {"区域": "华南", "收入_sum": 200.0}]
+    additive = ExecutionStepResult(
+        step_id="step_1",
+        sql="",
+        rows=additive_rows,
+        row_count=2,
+        truncated=False,
+        duration_ms=1,
+        columns=["区域", "收入_sum"],
+        step_type="group_agg",
+    )
+    revenue_text = _describe_table("各区域收入", additive, _plan("收入", "sum"))
+    assert "合计 300" in revenue_text
+
+
+def test_llm_plan_missing_absolute_month_falls_back_to_deterministic_filter(
+    app, sales_dataset
+) -> None:
+    """B2 兜底：LLM 计划漏掉点名年月时回退规则模板，绝不静默聚合全量。"""
+    orchestrator, user, session = _create_session(app, sales_dataset)
+    orchestrator.llm = FakeLLMProvider(
+        responses=[
+            {
+                "table": "销售明细",
+                "intent": "query",
+                "rationale": "按区域汇总收入",
+                "steps": [
+                    {
+                        "id": "step_1",
+                        "type": "group_agg",
+                        "dimensions": ["区域"],
+                        "metrics": [{"column": "收入", "function": "sum"}],
+                    }
+                ],
+            }
+        ]
+    )
+    result = orchestrator.on_user_message(user, session["id"], "2026-02各区域收入")
+    assert result["plan"] is not None
+    with app.state.session_factory() as db:
+        record = db.get(PlanRecord, result["plan"]["id"])
+    assert record is not None
+    filters = [step for step in record.plan["steps"] if step["type"] == "filter"]
+    assert filters
+    assert filters[0]["condition"] == {"column": "月份", "op": "eq", "value": "2026-02"}
+    assert any("规则模板" in note for note in result["notes"])
