@@ -1,0 +1,303 @@
+{
+  "attribute_cases": [
+    {
+      "name": "additivity_identity_and_dimension_ranking",
+      "metric": "收入",
+      "metric_kind": "summable",
+      "rows": [
+        {
+          "dimension": "区域",
+          "member": "华东",
+          "current_value": 60,
+          "previous_value": 50,
+          "delta": 10,
+          "contribution": 0.625,
+          "dimension_delta": 8,
+          "dimension_gross": 16
+        },
+        {
+          "dimension": "区域",
+          "member": "华南",
+          "current_value": 30,
+          "previous_value": 34,
+          "delta": -4,
+          "contribution": -0.25,
+          "dimension_delta": 8,
+          "dimension_gross": 16
+        },
+        {
+          "dimension": "区域",
+          "member": "华北",
+          "current_value": 20,
+          "previous_value": 18,
+          "delta": 2,
+          "contribution": 0.125,
+          "dimension_delta": 8,
+          "dimension_gross": 16
+        },
+        {
+          "dimension": "渠道",
+          "member": "电商",
+          "current_value": 80,
+          "previous_value": 74,
+          "delta": 6,
+          "contribution": 0.75,
+          "dimension_delta": 8,
+          "dimension_gross": 8
+        },
+        {
+          "dimension": "渠道",
+          "member": "线下",
+          "current_value": 30,
+          "previous_value": 28,
+          "delta": 2,
+          "contribution": 0.25,
+          "dimension_delta": 8,
+          "dimension_gross": 8
+        }
+      ],
+      "expect": {
+        "total_delta": 8,
+        "dimension_totals": {
+          "区域": 8,
+          "渠道": 8
+        },
+        "recommended_dimension": "渠道",
+        "forbid_notes_containing": [
+          "不满足可加性",
+          "各维度总变化不一致",
+          "结果为空"
+        ]
+      }
+    },
+    {
+      "name": "negative_values_and_zero_base",
+      "metric": "收入",
+      "metric_kind": "summable",
+      "rows": [
+        {
+          "dimension": "产品",
+          "member": "新产品",
+          "current_value": 200,
+          "previous_value": 0,
+          "delta": 200,
+          "contribution": 1.0,
+          "dimension_delta": 150,
+          "dimension_gross": 250
+        },
+        {
+          "dimension": "产品",
+          "member": "老产品",
+          "current_value": 700,
+          "previous_value": 750,
+          "delta": -50,
+          "contribution": -0.25,
+          "dimension_delta": 150,
+          "dimension_gross": 250
+        }
+      ],
+      "expect": {
+        "total_delta": 150,
+        "dimension_totals": {
+          "产品": 150
+        },
+        "recommended_dimension": "产品",
+        "notes_containing": [
+          "上期基数为 0"
+        ]
+      }
+    },
+    {
+      "name": "incomplete_periods_across_dimensions",
+      "metric": "收入",
+      "metric_kind": "summable",
+      "rows": [
+        {
+          "dimension": "区域",
+          "member": "华东",
+          "current_value": 62,
+          "previous_value": 50,
+          "delta": 12,
+          "contribution": 0.6,
+          "dimension_delta": 12,
+          "dimension_gross": 20
+        },
+        {
+          "dimension": "区域",
+          "member": "华南",
+          "current_value": 30,
+          "previous_value": 34,
+          "delta": -4,
+          "contribution": -0.2,
+          "dimension_delta": 12,
+          "dimension_gross": 20
+        },
+        {
+          "dimension": "区域",
+          "member": "华北",
+          "current_value": 20,
+          "previous_value": 18,
+          "delta": 2,
+          "contribution": 0.1,
+          "dimension_delta": 12,
+          "dimension_gross": 20
+        },
+        {
+          "dimension": "渠道",
+          "member": "电商",
+          "current_value": 80,
+          "previous_value": 74,
+          "delta": 6,
+          "contribution": 0.75,
+          "dimension_delta": 8,
+          "dimension_gross": 8
+        },
+        {
+          "dimension": "渠道",
+          "member": "线下",
+          "current_value": 30,
+          "previous_value": 28,
+          "delta": 2,
+          "contribution": 0.25,
+          "dimension_delta": 8,
+          "dimension_gross": 8
+        }
+      ],
+      "expect": {
+        "total_delta": 8,
+        "dimension_totals": {
+          "区域": 12,
+          "渠道": 8
+        },
+        "notes_containing": [
+          "各维度总变化不一致"
+        ],
+        "check_additivity": false
+      }
+    },
+    {
+      "name": "ratio_metric_must_not_be_decomposed",
+      "metric": "利润率",
+      "metric_kind": "ratio",
+      "rows": [
+        {
+          "dimension": "区域",
+          "member": "华东",
+          "current_value": 12,
+          "previous_value": 10,
+          "delta": 2,
+          "contribution": 1.0,
+          "dimension_delta": 2,
+          "dimension_gross": 2
+        }
+      ],
+      "expect": {
+        "total_delta": 2,
+        "metric_kind": "ratio",
+        "notes_containing": [
+          "不满足可加性",
+          "可加口径"
+        ]
+      }
+    },
+    {
+      "name": "avg_metric_must_not_be_decomposed",
+      "metric": "单价",
+      "metric_kind": "avg",
+      "rows": [
+        {
+          "dimension": "渠道",
+          "member": "电商",
+          "current_value": 104,
+          "previous_value": 100,
+          "delta": 4,
+          "contribution": 1.0,
+          "dimension_delta": 4,
+          "dimension_gross": 4
+        }
+      ],
+      "expect": {
+        "total_delta": 4,
+        "metric_kind": "avg",
+        "notes_containing": [
+          "不满足可加性",
+          "可加口径"
+        ]
+      }
+    }
+  ],
+  "detect_cases": [
+    {
+      "name": "single_period_degrades_to_cross_section",
+      "values": [
+        100
+      ],
+      "period_count": 1,
+      "expect": {
+        "degraded": true,
+        "notes_containing": [
+          "缺少历史周期"
+        ],
+        "conclusion_containing": "截面"
+      }
+    },
+    {
+      "name": "under_eight_periods_magnitude_only",
+      "values": [
+        100,
+        120,
+        90,
+        300
+      ],
+      "period_count": 4,
+      "expect": {
+        "degraded": false,
+        "notes_containing": [
+          "不做显著性判定"
+        ]
+      }
+    },
+    {
+      "name": "eight_periods_report_significance",
+      "values": [
+        100,
+        102,
+        99,
+        101,
+        98,
+        103,
+        100,
+        101,
+        500
+      ],
+      "period_count": 9,
+      "expect": {
+        "degraded": false,
+        "notes_containing": [
+          "显著性"
+        ],
+        "latest_is_anomaly": true
+      }
+    },
+    {
+      "name": "zero_base_change_rate_is_explicit",
+      "values": [
+        0,
+        50,
+        60,
+        70,
+        80,
+        90,
+        100,
+        110
+      ],
+      "period_count": 8,
+      "expect": {
+        "degraded": false,
+        "notes_containing": [
+          "基数为 0"
+        ]
+      }
+    }
+  ]
+}

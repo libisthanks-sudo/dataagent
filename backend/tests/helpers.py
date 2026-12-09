@@ -98,6 +98,60 @@ def write_typed_dates_workbook(path: Path) -> Path:
     return path
 
 
+def write_attribution_workbook(path: Path, *, months: int = 12) -> Path:
+    """12 个月销售数据，最后一个月华东/电商收入明显下滑（异动归因自检用）。
+
+    每月 4 个「区域 × 渠道」组合，前 11 个月收入稳定：
+    华东/电商 10000、华东/线下 6000、华南/电商 8000、华南/线下 5000；
+    最后一个月把华东/电商改成 6000（环比 -40%，可稳定触发异动与贡献度分解）。
+    """
+    workbook = Workbook()
+    worksheet = workbook.active
+    worksheet.title = "销售明细"
+    worksheet.append(["月份", "区域", "渠道", "产品", "收入", "订单数"])
+    for month in range(1, months + 1):
+        for region, channel, base in (
+            ("华东", "电商", 10000),
+            ("华东", "线下", 6000),
+            ("华南", "电商", 8000),
+            ("华南", "线下", 5000),
+        ):
+            revenue = base
+            if month == months and region == "华东" and channel == "电商":
+                revenue = 6000
+            worksheet.append(
+                [
+                    f"2026-{month:02d}",
+                    region,
+                    channel,
+                    f"{region}{channel}主打",
+                    revenue,
+                    max(1, revenue // 100),
+                ]
+            )
+    workbook.save(path)
+    return path
+
+
+def write_large_csv(path: Path, *, rows: int = 30_000) -> Path:
+    """生成确定性大 CSV（负载冒烟用；列结构与销售样例一致）。"""
+    import random
+
+    regions = ["华东", "华南", "华北", "西南", "东北"]
+    channels = ["电商", "线下", "分销"]
+    products = [f"产品{index:02d}" for index in range(10)]
+    rng = random.Random(42)
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        handle.write("月份,区域,渠道,产品,收入,订单数\n")
+        for index in range(rows):
+            handle.write(
+                f"2026-{index % 12 + 1:02d},{regions[index % len(regions)]},"
+                f"{channels[index % len(channels)]},{products[index % len(products)]},"
+                f"{round(rng.uniform(100, 50000), 2)},{rng.randint(1, 500)}\n"
+            )
+    return path
+
+
 def write_dirty_workbook(
     path: Path, *, good_first: int = 3, bad_after: int = 3, total: int = 10
 ) -> Path:
