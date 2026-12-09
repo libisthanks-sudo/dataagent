@@ -89,7 +89,12 @@ def truncate_to_tokens(text: str, budget: int) -> str:
             high = middle - 1
     if low == 0:
         return text[: max(1, budget)]  # 预算小到放不下标记时至少保留开头
-    return text[:low] + _TRUNCATION_MARK
+    result = text[:low] + _TRUNCATION_MARK
+    # 估算按片段取整，拼接后可能比预算多出 1–2 token；逐字符收紧保证硬上限。
+    while low > 0 and estimate_tokens(result) > budget:
+        low -= 1
+        result = text[:low] + _TRUNCATION_MARK
+    return result
 
 
 def create_llm_provider(settings: Settings) -> Any | None:

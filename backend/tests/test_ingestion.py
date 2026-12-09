@@ -44,7 +44,7 @@ def _ingest(storage, ingestion, path: Path, file_type: str):
     )
 
 
-@pytest.mark.parametrize("mode", ["openpyxl", "calamine"])
+@pytest.mark.parametrize("mode", ["openpyxl", "calamine", "fastexcel"])
 def test_ingest_sales_workbook(mode: str, tmp_path: Path) -> None:
     storage, ingestion, settings = _pipeline(tmp_path, xlsx_parser=mode)
     path = write_sales_workbook(tmp_path / "sales.xlsx")
@@ -77,7 +77,7 @@ def test_ingest_multi_sheet_skips_empty(tmp_path: Path) -> None:
     assert any("无数据行" in warning for warning in result.parse_report["warnings"])
 
 
-@pytest.mark.parametrize("mode", ["openpyxl", "calamine"])
+@pytest.mark.parametrize("mode", ["openpyxl", "calamine", "fastexcel"])
 def test_ingest_skips_hidden_sheet(mode: str, tmp_path: Path) -> None:
     """隐藏 Sheet 不应被当成数据集表（两类解析器行为一致）。"""
     storage, ingestion, _ = _pipeline(tmp_path, xlsx_parser=mode)
@@ -207,3 +207,55 @@ def test_parse_file_summary(tmp_path: Path) -> None:
     csv_infos = ingestion.parse_file(csv_path)
     assert csv_infos[0].row_count == 3
     assert csv_infos[0].column_count == 5
+
+
+def test_auto_parser_uses_fastexcel_arrow_fast_path(tmp_path: Path) -> None:
+    """B4：默认 auto 走 fastexcel 列式快速路径（SLO 主路径）。"""
+    storage, ingestion, _ = _pipeline(tmp_path)
+    path = write_sales_workbook(tmp_path / "sales.xlsx")
+    result = _ingest(storage, ingestion, path, "xlsx")
+    assert result.parse_report["parser"] == "fastexcel"
+    assert result.parse_report["tables"][0]["parser"] == "fastexcel"
+    assert result.dataset.tables[0].row_count == 8
+
+
+def test_coerce_arrow_column_integral_double_and_dirty_strings() -> None:
+    """B4：列式规整保持旧口径（整数值 double → int；脏值精确计数）。"""
+    import pyarrow as pa
+
+    from app.domain.ingestion.type_inference import InferredColumn, coerce_arrow_column
+
+    integral = pa.array([1.0, 2.0, None], type=pa.float64())
+    array, failed, tried, _ = coerce_arrow_column(InferredColumn("x", "int"), integral)
+    assert array.type == pa.int64()
+    assert array.to_pylist() == [1, 2, None]
+    assert failed == 0 and tried == 0
+
+    dirty = pa.array(["1", "2", "不是数字"], type=pa.string())
+    array, failed, tried, examples = coerce_arrow_column(InferredColumn("x", "int"), dirty)
+    assert array.to_pylist() == [1, 2, None]
+    assert failed == 1 and tried == 3
+    assert examples == ["不是数字"]
+
+
+def test_fastexcel_path_skips_physical_blank_rows(tmp_path: Path) -> None:
+    """B4：fastexcel 会为行号空洞补空行；必须按旧口径过滤，不影响结果。"""
+    from openpyxl import Workbook
+
+    workbook = Workbook()
+    worksheet = workbook.active
+    worksheet.cell(row=3, column=1, value="月份")
+    worksheet.cell(row=3, column=2, value="收入")
+    worksheet.cell(row=4, column=1, value="2026-01")
+    worksheet.cell(row=4, column=2, value=100)
+    worksheet.cell(row=6, column=1, value="2026-02")
+    worksheet.cell(row=6, column=2, value=200)
+    path = tmp_path / "gap.xlsx"
+    workbook.save(path)
+
+    storage, ingestion, _ = _pipeline(tmp_path)
+    result = _ingest(storage, ingestion, path, "xlsx")
+    table = result.dataset.tables[0]
+    assert table.row_count == 2
+    assert result.parse_report["parser"] == "fastexcel"
+    assert any("空行" in warning for warning in result.parse_report["warnings"])

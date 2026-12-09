@@ -24,7 +24,8 @@ def build_settings(tmp_path: Path, **overrides: Any) -> Settings:
         "auto_create_tables": True,
         "env": "test",
         "bcrypt_rounds": 4,
-        "xlsx_parser": "openpyxl",
+        # 与生产默认一致（auto → fastexcel 列式快速路径），保证 API 级用例覆盖主路径
+        "xlsx_parser": "auto",
     }
     defaults.update(overrides)
     return Settings(**defaults)

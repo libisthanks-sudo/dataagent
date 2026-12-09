@@ -29,7 +29,19 @@ from app.storage.local import LocalStorage  # noqa: E402
 REGIONS = ["华东", "华南", "华北", "西南", "东北"]
 CHANNELS = ["电商", "线下", "分销"]
 PRODUCTS = [f"产品{i:02d}" for i in range(30)]
-HEADERS = ["日期", "区域", "渠道", "产品", "收入", "订单数", "单价", "利润率", "成本", "客户数", "备注"]
+HEADERS = [
+    "日期",
+    "区域",
+    "渠道",
+    "产品",
+    "收入",
+    "订单数",
+    "单价",
+    "利润率",
+    "成本",
+    "客户数",
+    "备注",
+]
 
 
 def generate_xlsx(path: Path, rows: int) -> None:
@@ -81,7 +93,9 @@ def main() -> int:
     parser.add_argument("--file", type=Path, default=None, help="已有文件（xlsx/csv）")
     parser.add_argument("--rows", type=int, default=100_000)
     parser.add_argument("--format", choices=["xlsx", "csv"], default="xlsx")
-    parser.add_argument("--parser", choices=["auto", "openpyxl", "calamine"], default="auto")
+    parser.add_argument(
+        "--parser", choices=["auto", "fastexcel", "openpyxl", "calamine"], default="auto"
+    )
     parser.add_argument("--json", action="store_true", help="输出 JSON 结果")
     args = parser.parse_args()
 
@@ -94,8 +108,10 @@ def main() -> int:
         generate = generate_xlsx if args.format == "xlsx" else generate_csv
         started = time.perf_counter()
         generate(source_path, args.rows)
-        print(f"生成 {args.rows} 行文件耗时 {time.perf_counter() - started:.1f}s，"
-              f"大小 {source_path.stat().st_size / 1024 / 1024:.1f}MB")
+        print(
+            f"生成 {args.rows} 行文件耗时 {time.perf_counter() - started:.1f}s，"
+            f"大小 {source_path.stat().st_size / 1024 / 1024:.1f}MB"
+        )
         file_type = args.format
 
     settings = Settings(

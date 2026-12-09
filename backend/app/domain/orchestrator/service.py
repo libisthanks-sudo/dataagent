@@ -32,6 +32,7 @@ from app.domain.execution.plan import (
     AttributeStep,
     ComparePeriodStep,
     DrilldownStep,
+    FilterCondition,
     FilterStep,
     GroupAggStep,
     plan_hash,
@@ -1271,12 +1272,28 @@ class OrchestratorServiceImpl:
             try:
                 plan = parse_plan_for_user(response)
                 self.execution.validate(plan_to_dict(plan), profile_dict)
+                self._ensure_absolute_period(question, plan, profile)
                 return plan
             except PlanValidationError as exc:
                 if attempts >= self.settings.llm_plan_repair_attempts:
                     raise
                 attempts += 1
                 repair_note = _validation_feedback(exc)
+
+    def _ensure_absolute_period(
+        self, question: str, plan: AnalysisPlan, profile: DatasetProfile
+    ) -> None:
+        """B2 兜底：问题点名绝对年月时，LLM 计划必须包含对应时间筛选。
+
+        缺失时抛 ``PlanGenerationError``，由 ``_generate_plan`` 回退到确定性
+        模板（会生成筛选或给出可纠正的周期提示），杜绝静默聚合全量。
+        """
+        expected = self.template_planner.absolute_period_filter_for(question, profile)
+        if expected is None or _plan_covers_condition(plan, expected):
+            return
+        raise PlanGenerationError(
+            "LLM 计划未包含问题点名的绝对周期筛选（为保证口径，已改用规则模板）"
+        )
 
     # ==================================================================
     # 引导式模板与 LLM 健康状态
@@ -1842,6 +1859,9 @@ def _with_share(question: str, result: ExecutionStepResult) -> ExecutionStepResu
     if len(numeric_columns) != 1:
         return result
     metric = numeric_columns[0]
+    # 均值/比率/最值指标没有可加的总量，占比计算无业务含义。
+    if any(metric.endswith(suffix) for suffix in ("_avg", "_max", "_min", "_distinct")):
+        return result
     # 截断结果的占比必须基于全量合计（SQL 聚合）；拿不到全量合计时不展示占比，
     # 避免用前 N 行之和算出错误份额。
     aggregate = (result.aggregates or {}).get(metric)
@@ -1868,6 +1888,42 @@ def _result_payload(result: ExecutionStepResult) -> dict[str, Any]:
 def _brief(exc: Exception) -> str:
     text = getattr(exc, "message", None) or str(exc)
     return text.strip()[:300]
+
+
+def _plan_covers_condition(plan: AnalysisPlan, expected: FilterCondition) -> bool:
+    """计划中是否已有覆盖期望周期的筛选步骤。"""
+    return any(
+        isinstance(step, FilterStep) and _condition_covers(step.condition, expected)
+        for step in plan.steps
+    )
+
+
+def _condition_covers(actual: FilterCondition, expected: FilterCondition) -> bool:
+    """判断实际筛选是否等价/覆盖期望的周期筛选（宽松但拒绝无筛选）。"""
+    if actual.column != expected.column:
+        return False
+    actual_value = actual.value
+    expected_values: list[str] = []
+    if expected.op == "eq":
+        expected_values = [str(expected.value)]
+    elif expected.op == "in" and isinstance(expected.value, (list, tuple)):
+        expected_values = [str(value) for value in expected.value]
+    if actual.op == "eq":
+        return str(actual_value) in expected_values
+    if actual.op == "in" and isinstance(actual_value, (list, tuple)):
+        actual_values = {str(value) for value in actual_value}
+        return bool(expected_values) and set(expected_values) <= actual_values
+    if (
+        actual.op == "between"
+        and isinstance(actual_value, (list, tuple))
+        and len(actual_value) == 2
+    ):
+        low, high = str(actual_value[0]), str(actual_value[1])
+        # 期望本身就是区间（day/周粒度的月份筛选）：只要有同列时间筛选即认为覆盖
+        if expected.op == "between":
+            return True
+        return bool(expected_values) and all(low <= value <= high for value in expected_values)
+    return expected.op == "between"
 
 
 def _validation_feedback(exc: PlanValidationError) -> str:
@@ -1992,6 +2048,33 @@ def _display_metric(column: str) -> str:
     return column
 
 
+_AGGREGATION_SUFFIXES = ("_sum", "_avg", "_count", "_max", "_min", "_distinct")
+_ADDITIVE_FUNCTIONS = {"sum", "count"}
+_NON_ADDITIVE_NOTE = {
+    "avg": "「平均值」不可加总，本次不展示汇总值",
+    "max": "「最大值」不可加总，本次不展示汇总值",
+    "min": "「最小值」不可加总，本次不展示汇总值",
+    "distinct": "「去重计数」不可加总，本次不展示汇总值",
+}
+
+
+def _metric_function(plan: AnalysisPlan, metric: str) -> str | None:
+    """从计划中找出结果列对应的聚合函数（用于判断「合计」口径是否可加）。"""
+    for step in plan.steps:
+        if not isinstance(step, GroupAggStep):
+            continue
+        for spec in step.metrics:
+            alias = spec.alias or (
+                f"{spec.column}_{spec.function}" if spec.column else spec.function
+            )
+            if alias == metric:
+                return spec.function
+    for suffix in _AGGREGATION_SUFFIXES:
+        if metric.endswith(suffix) and len(metric) > len(suffix):
+            return suffix[1:]
+    return None
+
+
 def _result_total(
     result: ExecutionStepResult, metric: str, rows: list[dict[str, Any]]
 ) -> float | None:
@@ -2036,12 +2119,16 @@ def _describe_table(
     if metric is None:
         return f"分析完成，返回 {len(rows)} 行结果（{'、'.join(columns)}）。"
     metric_label = _display_metric(metric)
-    total = _result_total(result, metric, rows)
+    function = _metric_function(plan, metric)
+    additive = function is None or function in _ADDITIVE_FUNCTIONS
+    # 均值/比率/最值/去重计数的「合计」没有业务含义（各行均值求和 ≠ 总体均值），
+    # 不展示可加合计，并在口径中明确说明，避免误导。
+    total = _result_total(result, metric, rows) if additive else None
     if len(rows) == 1 and category is None:
         return f"「{metric_label}」为 {_format_number(rows[0].get(metric))}。"
     total_rows = _result_total_rows(result, rows)
 
-    wants_share = any(hint in question for hint in ("占比", "比例", "份额", "分布"))
+    wants_share = additive and any(hint in question for hint in ("占比", "比例", "份额", "分布"))
     parts: list[str] = []
     for row in rows[:8]:
         label = _format_number(row.get(category)) if category else "合计"
@@ -2061,6 +2148,8 @@ def _describe_table(
             summary += "（结果已截断，合计按展示行计算，可能不完整）"
         elif wants_share:
             summary += "，占比按全量合计计算"
+    elif category and not additive:
+        summary += f"。{_NON_ADDITIVE_NOTE.get(function or '', '该指标不可加总，故不展示合计')}"
     elif result.truncated:
         summary += "。结果已截断，完整合计请通过导出/证据表核对"
     summary += f"。分析口径：{plan_summary(plan)}"

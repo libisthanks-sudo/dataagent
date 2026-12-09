@@ -42,7 +42,9 @@ class Settings(BaseSettings):
     allowed_extensions: tuple[str, ...] = (".xlsx", ".csv")
 
     # ---- 解析 / 画像 ----
-    xlsx_parser: Literal["auto", "openpyxl", "calamine"] = "auto"
+    # auto：优先 fastexcel（calamine Rust 内核，Arrow 列式，高密度大文件最快），
+    # 缺失时回退 calamine，再回退 openpyxl。
+    xlsx_parser: Literal["auto", "fastexcel", "openpyxl", "calamine"] = "auto"
     infer_sample_rows: int = 10_000  # 类型推断采样行数
     header_scan_rows: int = 20  # 表头识别扫描行数
     profile_full_limit: int = 100_000  # ≤10 万行全量画像

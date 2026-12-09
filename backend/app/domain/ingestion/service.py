@@ -21,13 +21,22 @@ from typing import Any
 
 import duckdb
 import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
 
 from app.config import Settings
 from app.domain.ingestion.header import detect_header
-from app.domain.ingestion.parsers import SheetStream, WorkbookParser, create_workbook_parser
+from app.domain.ingestion.parsers import (
+    ArrowSheetStream,
+    ArrowWorkbookParser,
+    SheetStream,
+    WorkbookParser,
+    create_workbook_parser,
+)
 from app.domain.ingestion.type_inference import (
     KIND_TO_DUCKDB,
     InferredColumn,
+    coerce_arrow_column,
     coerce_column_to_arrow,
     infer_column,
     is_empty,
@@ -121,6 +130,12 @@ class IngestionServiceImpl(IngestionService):
                     artifacts, parsed_tables, table_reports, parser_name, csv_report = (
                         self._ingest_csv(conn, source, dataset_id)
                     )
+                elif hasattr(self.parser, "iter_arrow_sheets"):
+                    artifacts, parsed_tables, table_reports = self._ingest_workbook_arrow(
+                        source, dataset_id
+                    )
+                    parser_name = getattr(self.parser, "name", "unknown")
+                    csv_report = {}
                 else:
                     artifacts, parsed_tables, table_reports = self._ingest_workbook(
                         conn, source, dataset_id
@@ -221,6 +236,203 @@ class IngestionServiceImpl(IngestionService):
             parsed_tables.append(parsed)
             table_reports.append(report)
         return artifacts, parsed_tables, table_reports
+
+    # ------------------------------------------------------------------
+    # xlsx 列式快速路径（fastexcel → Arrow，避免逐单元格 Python 转换）
+    # ------------------------------------------------------------------
+    def _ingest_workbook_arrow(
+        self,
+        source: DatasetSource,
+        dataset_id: str,
+    ) -> tuple[list[TableArtifact], list[ParsedTableInfo], list[dict[str, Any]]]:
+        artifacts: list[TableArtifact] = []
+        parsed_tables: list[ParsedTableInfo] = []
+        table_reports: list[dict[str, Any]] = []
+        parser: ArrowWorkbookParser = self.parser  # type: ignore[assignment]
+
+        for sheet in parser.iter_arrow_sheets(
+            source.upload_path, scan_rows=self.settings.header_scan_rows
+        ):
+            if sheet.hidden:
+                table_reports.append(
+                    {
+                        "name": sheet.name,
+                        "hidden": True,
+                        "row_count": 0,
+                        "column_count": 0,
+                        "skipped": True,
+                        "warnings": ["已跳过隐藏 Sheet"],
+                    }
+                )
+                continue
+            outcome = self._ingest_sheet_arrow(
+                sheet,
+                dataset_id,
+                position=len(artifacts) + 1,
+                file_stem=source.name,
+            )
+            if outcome is None:
+                table_reports.append(
+                    {
+                        "name": sheet.name,
+                        "hidden": False,
+                        "row_count": 0,
+                        "column_count": 0,
+                        "skipped": True,
+                        "warnings": ["Sheet 无数据行，已跳过"],
+                    }
+                )
+                continue
+            artifact, parsed, report = outcome
+            artifacts.append(artifact)
+            parsed_tables.append(parsed)
+            table_reports.append(report)
+        return artifacts, parsed_tables, table_reports
+
+    def _ingest_sheet_arrow(
+        self,
+        sheet: ArrowSheetStream,
+        dataset_id: str,
+        *,
+        position: int,
+        file_stem: str,
+    ) -> tuple[TableArtifact, ParsedTableInfo, dict[str, Any]] | None:
+        scanned = list(sheet.scan_rows)
+        if not scanned:
+            return None
+        width = max(len(row) for row in scanned)
+        scanned = [self._fit_width(row, width) for row in scanned]
+        decision = detect_header(scanned, scan_limit=self.settings.header_scan_rows)
+        if not decision.columns:
+            return None
+        warnings: list[str] = list(decision.warnings)
+
+        # 去掉扫描窗口内完全为空的尾部列（与行流路径口径一致）
+        keep = 0
+        for index in range(width):
+            if any(not is_empty(row[index]) for row in scanned):
+                keep = index + 1
+        keep = max(keep, 1)
+        column_names = decision.columns[:keep]
+
+        header_row: int | None = None
+        if decision.header_index is not None:
+            absolute = sheet.absolute_row_numbers
+            header_row = (
+                absolute[decision.header_index]
+                if decision.header_index < len(absolute)
+                else decision.header_index
+            )
+
+        table = sheet.read_arrow(header_row, keep)
+        extra_cells = 0
+        total_width = table.num_columns
+        if total_width > keep:
+            extra_cells = _non_empty_row_count(table, keep, total_width)
+            if extra_cells:
+                warnings.append(
+                    f"{extra_cells} 行存在超出表宽的单元格，已截断（请检查表头是否错位）"
+                )
+            table = table.select(list(range(keep)))
+        elif total_width < keep:
+            arrays = [table.column(index) for index in range(total_width)]
+            arrays.extend(pa.nulls(table.num_rows, pa.string()) for _ in range(keep - total_width))
+            table = pa.Table.from_arrays(arrays, names=column_names)
+        empty_rows = 0
+        if table.num_rows:
+            empty_mask = _empty_row_mask(table)
+            empty_rows = int(pc.sum(pc.cast(empty_mask, pa.int64())).as_py() or 0)
+            if empty_rows:
+                table = table.filter(pc.invert(empty_mask))
+                warnings.append(f"已跳过 {empty_rows} 个空行")
+        if table.num_rows == 0:
+            return None
+        table = table.rename_columns(column_names)
+
+        sample = table.slice(0, self.settings.infer_sample_rows)
+        columns = [
+            infer_column(name, _inference_values(sample.column(index)))
+            for index, name in enumerate(column_names)
+        ]
+
+        failures = [0] * len(columns)
+        attempted = [0] * len(columns)
+        examples: dict[int, list[str]] = {}
+        arrays: list[pa.Array] = []
+        for index, column in enumerate(columns):
+            array, failed, tried, failed_examples = coerce_arrow_column(column, table.column(index))
+            arrays.append(array)
+            if failed:
+                failures[index] += failed
+                attempted[index] += tried
+                if failed_examples and index not in examples:
+                    examples[index] = failed_examples
+
+        for index, column in enumerate(columns):
+            if not attempted[index]:
+                continue
+            ratio = failures[index] / attempted[index]
+            if ratio > self.settings.max_coercion_failure_ratio:
+                raise ParseError(
+                    f"列「{column.name}」有 {failures[index]}/{attempted[index]} 个值无法解析为 "
+                    f"{column.kind}，超过容忍阈值，请修正文件后重试",
+                    details={
+                        "column": column.name,
+                        "failed": failures[index],
+                        "attempted": attempted[index],
+                        "examples": examples.get(index, []),
+                    },
+                )
+            if failures[index]:
+                warnings.append(
+                    f"列「{column.name}」有 {failures[index]}/{attempted[index]} 个值无法解析为 "
+                    f"{column.kind}，已置空（示例：{'；'.join(examples.get(index, [])[:3])}）"
+                )
+
+        final_table = pa.Table.from_arrays(arrays, names=column_names)
+        internal_name = f"table_{position}"
+        parquet_path = self.storage.parquet_path(dataset_id, internal_name)
+        pq.write_table(final_table, parquet_path, compression="ZSTD")
+
+        display_name = (sheet.name or file_stem).strip()[:255] or file_stem
+        artifact = TableArtifact(
+            position=position,
+            name=display_name,
+            internal_name=internal_name,
+            parquet_path=parquet_path,
+            row_count=final_table.num_rows,
+            columns=[
+                {
+                    "name": column.name,
+                    "dtype": column.kind,
+                    "temporal_format": column.temporal_format,
+                }
+                for column in columns
+            ],
+        )
+        skipped_rows = sheet.leading_empty_rows + (
+            decision.header_index if decision.header_index is not None else 0
+        )
+        parsed = ParsedTableInfo(
+            name=display_name,
+            row_count=final_table.num_rows,
+            column_count=len(columns),
+            skipped_rows=skipped_rows,
+            warnings=warnings,
+        )
+        report = {
+            "name": display_name,
+            "internal_name": internal_name,
+            "row_count": final_table.num_rows,
+            "column_count": len(columns),
+            "skipped_rows": skipped_rows,
+            "empty_rows": empty_rows,
+            "extra_cells": extra_cells,
+            "hidden": False,
+            "warnings": warnings,
+            "parser": getattr(self.parser, "name", "unknown"),
+        }
+        return artifact, parsed, report
 
     def _ingest_sheet(
         self,
@@ -578,6 +790,46 @@ class IngestionServiceImpl(IngestionService):
                 details={"reason": str(exc)},
             ) from exc
         return temp_path, "gb18030", temp_path
+
+
+def _inference_values(array: pa.Array) -> list[Any]:
+    """类型推断样本：把整数值的浮点还原成 int。
+
+    fastexcel 的数值列统一为 double（如 20260101、订单数 120）。旧
+    openpyxl/calamine 路径对整数单元格返回 int，数字型时间（YYYYMMDD /
+    Excel 序列号）识别依赖 int 类型，这里保持一致口径。
+    """
+    values = array.to_pylist()
+    return [
+        int(value) if isinstance(value, float) and value.is_integer() else value for value in values
+    ]
+
+
+def _empty_row_mask(table: pa.Table) -> pa.Array:
+    """全列为空（null/空串）的行掩码（SQL 三值逻辑，null 不污染结果）。"""
+    mask: pa.Array | None = None
+    for column in table.columns:
+        current = pc.is_null(column)
+        if pa.types.is_string(column.type) or pa.types.is_large_string(column.type):
+            current = pc.or_kleene(current, pc.equal(column, ""))
+        mask = current if mask is None else pc.and_kleene(mask, current)
+    if mask is None:  # 没有列：所有行都视为空
+        return pa.array([True] * table.num_rows, type=pa.bool_())
+    return pc.fill_null(mask, False)
+
+
+def _non_empty_row_count(table: pa.Table, start: int, end: int) -> int:
+    """表宽之外（keep..total_width）存在非空值的行数，用于显式告警。"""
+    mask: pa.Array | None = None
+    for index in range(start, end):
+        column = table.column(index)
+        current = pc.is_valid(column)
+        if pa.types.is_string(column.type) or pa.types.is_large_string(column.type):
+            current = pc.and_kleene(current, pc.not_equal(column, ""))
+        mask = current if mask is None else pc.or_kleene(mask, current)
+    if mask is None:
+        return 0
+    return int(pc.sum(pc.cast(pc.fill_null(mask, False), pa.int64())).as_py() or 0)
 
 
 __all__ = ["IngestionServiceImpl"]

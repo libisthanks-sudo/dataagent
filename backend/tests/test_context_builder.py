@@ -38,7 +38,9 @@ def test_plan_messages_fit_budget_and_include_profile() -> None:
 
 
 def test_history_drops_oldest_turns_first() -> None:
-    builder = _builder(llm_input_token_budget=900, llm_profile_token_budget=200)
+    # 预算包含系统提示（含数据边界安全规则）；这里验证「先丢最老轮次」的
+    # 行为，故给足容纳最近一轮的空间。
+    builder = _builder(llm_input_token_budget=1_200, llm_profile_token_budget=200)
     dataset = build_dataset_profile(sales_profile_dict())
     history = [
         {"role": "user", "content": "OLD-TURN-SENTINEL " + "旧问题" * 80},
@@ -50,7 +52,7 @@ def test_history_drops_oldest_turns_first() -> None:
     joined = "\n".join(message["content"] for message in messages)
     assert "最近一轮问题" in joined
     assert "OLD-TURN-SENTINEL" not in joined
-    assert sum(estimate_tokens(item["content"]) for item in messages) <= 900
+    assert sum(estimate_tokens(item["content"]) for item in messages) <= 1_200
 
 
 def test_profile_digest_is_compressed_to_budget() -> None:
