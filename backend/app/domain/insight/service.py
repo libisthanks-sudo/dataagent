@@ -189,7 +189,11 @@ class InsightServiceImpl(InsightService):
             ordered = sorted(
                 items, key=lambda item: abs(to_float(item.get("delta")) or 0.0), reverse=True
             )
-            top = ordered[0] if ordered else None
+            # 编译器补的「其他」是尾部成员的汇总桶，只用于可加性与证据表；
+            # 它不是真实成员，不能参与 top_member / importance 计算，否则
+            # 「100 个成员平均变化」的维度会因巨大的「其他」桶被误判为最集中维度。
+            real_members = [item for item in ordered if str(item.get("member")) != "其他"]
+            top = real_members[0] if real_members else None
             top_delta = abs(to_float(top.get("delta")) or 0.0) if top is not None else 0.0
             importance = top_delta / gross if gross > 0 else 0.0
             ranking.append(
