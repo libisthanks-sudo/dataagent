@@ -29,7 +29,8 @@ def test_iter_sheets_returns_all_sheets(mode: str, tmp_path: Path) -> None:
     assert collected[2][1] == [["列1", "列2"]]
 
 
-def test_openpyxl_reports_hidden_sheets(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mode", PARSER_MODES)
+def test_parsers_report_hidden_sheets(mode: str, tmp_path: Path) -> None:
     path = tmp_path / "hidden.xlsx"
     workbook = Workbook()
     workbook.active.title = "可见"
@@ -39,7 +40,7 @@ def test_openpyxl_reports_hidden_sheets(tmp_path: Path) -> None:
     hidden.sheet_state = "hidden"
     workbook.save(path)
 
-    parser = create_workbook_parser("openpyxl")
+    parser = create_workbook_parser(mode)
     sheets = {sheet.name: sheet for sheet in parser.iter_sheets(path)}
     assert sheets["隐藏"].hidden is True
     assert sheets["可见"].hidden is False

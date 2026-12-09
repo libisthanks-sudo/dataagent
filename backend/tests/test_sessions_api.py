@@ -134,8 +134,9 @@ def test_preview_switch_off_executes_without_confirmation(
     body = response.json()
     assert body["plan"] is None
     assert body["job_id"]
+    assert isinstance(body["stream_from"], int)
 
-    events = _read_events(auth_client, session["id"])
+    events = _read_events(auth_client, session["id"], last_event_id=body["stream_from"])
     assert events[-1]["type"] == "done"
     assert events[-1]["data"]["status"] == "succeeded"
     trace = auth_client.get(f"/api/sessions/{session['id']}/trace").json()["items"]
@@ -224,6 +225,46 @@ def test_sse_resumes_after_last_event_id(
     assert resumed
     assert all(event["id"] > anchor for event in resumed)
     assert resumed[-1]["type"] == "done"
+
+
+def test_stream_from_skips_previous_done_for_second_query(
+    auth_client: TestClient, sales_dataset: dict[str, Any]
+) -> None:
+    """回归：同一会话第二轮必须只收到本轮事件，不能被上一轮 done 提前关闭。"""
+    session = _create_session(auth_client, sales_dataset["id"])
+    first = auth_client.post(
+        f"/api/sessions/{session['id']}/messages", json={"text": "各区域收入"}
+    ).json()
+    first_confirm = auth_client.post(
+        f"/api/sessions/{session['id']}/plans/{first['plan']['id']}/confirm",
+        json={"approved": True},
+    ).json()
+    assert isinstance(first_confirm["stream_from"], int)
+    first_events = _read_events(
+        auth_client, session["id"], last_event_id=first_confirm["stream_from"]
+    )
+    assert first_events and first_events[-1]["type"] == "done"
+
+    second = auth_client.post(
+        f"/api/sessions/{session['id']}/messages", json={"text": "各渠道收入"}
+    ).json()
+    assert isinstance(second["stream_from"], int)
+    second_confirm = auth_client.post(
+        f"/api/sessions/{session['id']}/plans/{second['plan']['id']}/confirm",
+        json={"approved": True},
+    ).json()
+    assert isinstance(second_confirm["stream_from"], int)
+
+    second_events = _read_events(
+        auth_client, session["id"], last_event_id=second_confirm["stream_from"]
+    )
+    assert second_events, "第二轮没有任何事件（疑似被上一轮 done 提前关闭）"
+    assert second_events[-1]["type"] == "done"
+    assert second_events[-1]["data"]["plan_id"] == second["plan"]["id"]
+    done_plan_ids = {
+        event["data"].get("plan_id") for event in second_events if event["type"] == "done"
+    }
+    assert done_plan_ids == {second["plan"]["id"]}
 
 
 # ---------------------------------------------------------------------------

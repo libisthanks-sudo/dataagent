@@ -175,14 +175,16 @@ export const api = {
     }),
 
   confirmPlan: (sessionId: string, planId: string, approved: boolean) =>
-    request<{ status: string; plan_id: string; job_id?: string | null }>(
-      `/sessions/${sessionId}/plans/${planId}/confirm`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ approved }),
-      },
-    ),
+    request<{
+      status: string;
+      plan_id: string;
+      job_id?: string | null;
+      stream_from?: number | null;
+    }>(`/sessions/${sessionId}/plans/${planId}/confirm`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ approved }),
+    }),
 
   getTrace: (sessionId: string) =>
     request<{ session_id: string; dataset_version: number; items: TraceItem[] }>(
@@ -213,8 +215,16 @@ export const api = {
   getShare: (token: string) => request<SharePayload>(`/share/${token}`),
 };
 
-export function sessionStreamUrl(sessionId: string): string {
-  return `${API_BASE}/sessions/${sessionId}/stream`;
+/**
+ * SSE 地址。``afterSeq`` 是本次执行的事件起点（服务端返回的 stream_from）：
+ * 不传游标时服务端会从 0 重放整段会话，多轮对话会先遇到上一轮的 done 而立即关闭。
+ */
+export function sessionStreamUrl(sessionId: string, afterSeq?: number | null): string {
+  const url = `${API_BASE}/sessions/${sessionId}/stream`;
+  if (typeof afterSeq === "number" && afterSeq > 0) {
+    return `${url}?last_event_id=${afterSeq}`;
+  }
+  return url;
 }
 
 export function errorMessage(error: unknown): string {

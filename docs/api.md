@@ -371,6 +371,11 @@
 ```
 
 预览关闭（`preview_enabled=false`）时直接执行：`plan` 为 `null`，返回 `job_id`，执行事件经 SSE 推送。
+
+响应中的 `stream_from` 是本次执行事件的 SSE 起点（事件序号）：客户端接入
+`GET /api/sessions/{id}/stream?last_event_id=<stream_from>`，即可跳过历史事件。
+不传游标时服务端从 0 重放整段会话，多轮对话会先遇到上一轮的 `done` 而立即关闭连接。
+
 洞察类计划（intent 为 `anomaly` / `attribution`）始终强制预览一次。
 
 ### 4.4 确认 / 修改计划 ✅
@@ -383,7 +388,7 @@
 
 - `approved=false` → `202 { "status": "cancelled", "plan_id": "…" }`，不执行任何步骤；
 - `steps` 非空 → 用修改后的步骤替换计划（重新校验，失败返回 `422 PLAN_INVALID`）；
-- 确认成功 → `202 { "status": "executing", "plan_id": "…", "job_id": "…" }`，执行转入 SSE 推送。
+- 确认成功 → `202 { "status": "executing", "plan_id": "…", "job_id": "…", "stream_from": 21 }`，执行转入 SSE 推送；`stream_from` 语义同 4.3。
 
 ### 4.5 SSE 事件流 ✅
 
@@ -539,5 +544,5 @@ LLM 恢复后 `capabilities.llm_available` 变为 `true`，前端自动切回对
 | --- | --- | --- |
 | 2026-12-09 | v1.0 | P0 冻结：认证、数据集上传/列表/详情/画像/删除；会话与洞察接口面冻结待实现 |
 | 2026-12-09 | v1.1 | P1 实现会话/消息/确认/SSE/轨迹；新增会话详情与 `PATCH /api/sessions/{id}`（向后兼容新增）；新增错误码 `SESSION_NOT_FOUND` / `DATASET_NOT_READY` / `PLAN_INVALID` / `PLAN_FAILED`；计划步骤新增 `sql` 字段（只增不改） |
-| 2026-12-09 | v1.2 | P2 实现导出/分享/回放；SSE `result` 新增 `step_type`，`charts.type` 新增 `waterfall`，`done` 新增 `insights` / `suggestions`；新增 `GET /api/sessions/{id}/capabilities`、`GET/POST /api/sessions/{id}/templates…`、`GET /api/share/{token}`（向后兼容新增）；新增错误码 `INSUFFICIENT_PERIODS` / `EXPORT_EMPTY` |
+| 2026-12-09 | v1.2 | QA（LIBI-10）：消息/确认响应新增 `stream_from`（SSE 起点，修复多轮对话重放旧 `done` 导致事件流提前关闭）；P2 实现导出/分享/回放；SSE `result` 新增 `step_type`，`charts.type` 新增 `waterfall`，`done` 新增 `insights` / `suggestions`；新增 `GET /api/sessions/{id}/capabilities`、`GET/POST /api/sessions/{id}/templates…`、`GET /api/share/{token}`（向后兼容新增）；新增错误码 `INSUFFICIENT_PERIODS` / `EXPORT_EMPTY` |
 | 2026-12-09 | v1.3 | P3 加固：`capabilities` 新增 `llm_state` / `usage` / `result_cache`（向后兼容新增）；审计表改为数据库级 append-only（无 API 变更）；LLM 瞬时故障重试 1 次、熔断后定时探测恢复 |

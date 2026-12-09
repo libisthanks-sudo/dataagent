@@ -121,7 +121,14 @@ class PlanCompiler:
         return f"SELECT * FROM {previous}\nWHERE {condition}"
 
     def _compile_group_agg(self, step: GroupAggStep, previous: str, table: TableInfo) -> str:
-        dimensions = [quote_ident(self._column(name, table).name) for name in step.dimensions]
+        dimensions = []
+        for name in step.dimensions:
+            column = self._column(name, table)
+            expression = quote_ident(column.name)
+            if column.name != name:
+                # 同义词/归一化列名：按计划中的名字输出，保证下游 sort/top_n 引用的列名一致
+                expression += f" AS {quote_ident(name)}"
+            dimensions.append(expression)
         metrics = [
             f"{_aggregate_sql(metric, table)} AS {quote_ident(metric_alias(metric))}"
             for metric in step.metrics
@@ -307,6 +314,10 @@ dim_delta_{index} AS (
 
         ctes = "\n,\n".join(cte_parts)
         unioned = "\nUNION ALL\n".join(union_parts)
+        # top_k 截断会把尾部成员丢掉，导致 ΣΔ_i ≠ dimension_delta、瀑布图与
+        # 证据表无法对账；这里为被截断成员补一行「其他」汇总桶，保证输出
+        # 成员可加性恒等成立。period_count 是**筛选后**的周期数，供 insight
+        # 发现「继承时间筛选后只剩 1 个周期」的虚假变化。
         return f"""WITH base AS (
   SELECT *, {time_expr} AS "__period" FROM {previous}{period_filter}
 ),
@@ -322,13 +333,34 @@ scored AS (
          SUM(abs("delta")) OVER (PARTITION BY "dimension") AS "dimension_gross",
          row_number() OVER (
            PARTITION BY "dimension" ORDER BY abs("delta") DESC NULLS LAST
-         ) AS "__rank"
+         ) AS "__rank",
+         "__period_count"
   FROM unioned
+  CROSS JOIN (
+    SELECT count(DISTINCT "__period") AS "__period_count" FROM base
+  ) AS "__periods"
+),
+final AS (
+  SELECT "dimension", "member", "current_value", "previous_value", "delta",
+         "contribution", "dimension_delta", "dimension_gross", "__period_count"
+  FROM scored
+  WHERE "__rank" <= {step.top_k}
+  UNION ALL
+  SELECT "dimension", '其他' AS "member",
+         SUM("current_value") AS "current_value",
+         SUM("previous_value") AS "previous_value",
+         SUM("delta") AS "delta",
+         SUM("delta") / NULLIF(MAX("dimension_gross"), 0) AS "contribution",
+         MAX("dimension_delta") AS "dimension_delta",
+         MAX("dimension_gross") AS "dimension_gross",
+         MAX("__period_count") AS "__period_count"
+  FROM scored
+  WHERE "__rank" > {step.top_k}
+  GROUP BY "dimension"
 )
 SELECT "dimension", "member", "current_value", "previous_value", "delta", "contribution",
-       "dimension_delta", "dimension_gross"
-FROM scored
-WHERE "__rank" <= {step.top_k}
+       "dimension_delta", "dimension_gross", "__period_count" AS "period_count"
+FROM final
 ORDER BY "dimension", abs("delta") DESC NULLS LAST"""
 
     # ------------------------------------------------------------------
@@ -355,7 +387,13 @@ ORDER BY "dimension", abs("delta") DESC NULLS LAST"""
         else:
             base_cte = ""
 
-        dimensions = [quote_ident(self._column(name, table).name) for name in step.dimensions]
+        dimensions = []
+        for name in step.dimensions:
+            column = self._column(name, table)
+            expression = quote_ident(column.name)
+            if column.name != name:
+                expression += f" AS {quote_ident(name)}"
+            dimensions.append(expression)
         alias = drilldown_alias(step.metric, step.aggregation)
         if step.metric is None:
             aggregate = "COUNT(*)"

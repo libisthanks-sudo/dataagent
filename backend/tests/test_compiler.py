@@ -332,6 +332,31 @@ def test_golden_path_filter_group_sort(tmp_path: Path) -> None:
     ]
 
 
+def test_synonym_dimension_plan_compiles_and_executes(tmp_path: Path) -> None:
+    """回归：业务同义词维度（地区→区域）后接同名排序必须可执行，而不是 Binder Error。"""
+    parquet = build_parquet(tmp_path / "table_1.parquet")
+    service = _service()
+    plan = _plan(
+        [
+            {
+                "id": "step_1",
+                "type": "group_agg",
+                "dimensions": ["地区"],
+                "metrics": [{"column": "收入", "function": "sum"}],
+            },
+            {"id": "step_2", "type": "sort", "column": "地区", "direction": "desc"},
+        ]
+    )
+    service.validate(plan, sales_profile_dict())
+    results = service.execute(service.compile(plan, sales_profile_dict()), sales_artifact(parquet))
+    assert [result.status for result in results] == ["succeeded", "succeeded"]
+    assert results[-1].columns == ["地区", "收入_sum"]
+    by_region = {row["地区"]: row["收入_sum"] for row in results[-1].rows}
+    assert by_region == {"华东": 33500.5, "华南": 27500.0, "华北": 13700.0}
+    # ORDER BY 按字符串（UTF-8）降序，与 DuckDB 的二进制排序一致
+    assert [row["地区"] for row in results[-1].rows] == sorted(by_region, reverse=True)
+
+
 def test_compare_period_values(tmp_path: Path) -> None:
     parquet = build_parquet(tmp_path / "table_1.parquet")
     service = _service()
@@ -586,6 +611,80 @@ def test_attribute_outputs_dimension_totals(tmp_path: Path) -> None:
     for items in by_dimension.values():
         delta_sum = sum(item["delta"] for item in items)
         assert delta_sum == pytest.approx(items[0]["dimension_delta"])
+
+
+def test_attribute_top_k_collapses_tail_members_into_other_bucket(tmp_path: Path) -> None:
+    """top_k 截断不能丢成员：尾部成员进「其他」桶，保持 ΣΔ_i = dimension_delta。"""
+    import duckdb
+
+    path = tmp_path / "six_regions.parquet"
+    connection = duckdb.connect()
+    try:
+        connection.execute('CREATE TABLE "table_1" (月份 VARCHAR, 区域 VARCHAR, 收入 DOUBLE)')
+        deltas = {
+            "甲区": 100.0,
+            "乙区": -60.0,
+            "丙区": 40.0,
+            "丁区": -30.0,
+            "戊区": 20.0,
+            "己区": -10.0,
+        }
+        rows = []
+        for region, delta in deltas.items():
+            rows.append(("2026-03", region, 1000.0))
+            rows.append(("2026-04", region, 1000.0 + delta))
+        connection.executemany('INSERT INTO "table_1" VALUES (?, ?, ?)', rows)
+        connection.execute(f"COPY \"table_1\" TO '{path}' (FORMAT PARQUET)")
+    finally:
+        connection.close()
+
+    service = _service()
+    plan = _single(
+        {
+            "id": "step_1",
+            "type": "attribute",
+            "metric": "收入",
+            "time_column": "月份",
+            "granularity": "month",
+            "dimensions": ["区域"],
+            "top_k": 5,
+        }
+    )
+    service.validate(plan, sales_profile_dict())
+    rows = service.execute(service.compile(plan, sales_profile_dict()), sales_artifact(path))[
+        -1
+    ].rows
+    assert len(rows) == 6  # top 5 + 其他
+    members = {row["member"]: row for row in rows}
+    assert "其他" in members
+    assert members["其他"]["delta"] == pytest.approx(-10.0)
+    assert sum(row["delta"] for row in rows) == pytest.approx(60.0)
+    assert sum(abs(row["delta"]) for row in rows) == pytest.approx(260.0)
+    assert all(row["period_count"] == 2 for row in rows)
+
+
+def test_validator_rejects_time_filter_that_leaves_one_period() -> None:
+    """回归高 3：继承「上月」等时间筛选后只剩一个周期，禁止生成归因。"""
+    service = _service()
+    plan = _plan(
+        [
+            filter_step(step_id="step_1", column="月份", value="2026-04"),
+            {
+                "id": "step_2",
+                "type": "attribute",
+                "metric": "收入",
+                "time_column": "月份",
+                "granularity": "month",
+                "dimensions": ["区域"],
+                "top_k": 5,
+            },
+        ]
+    )
+    with pytest.raises(PlanValidationError) as excinfo:
+        service.validate(plan, sales_profile_dict())
+    codes = _codes(excinfo.value)
+    assert "INSUFFICIENT_PERIODS" in codes
+    assert "2 个周期" in excinfo.value.errors[0]["message"]
 
 
 def test_validator_rejects_insufficient_periods() -> None:

@@ -3,7 +3,7 @@
 - 日期：2026-12-09
 - 环境：macOS（darwin 27.2.0 / Apple Silicon）、Python 3.12.10、DuckDB 2.0.1
 - 基线：P2 合并后的 `main`（PR #4，merge commit `fdf341d`）
-- 自动化回归：`cd backend && pytest -q` → **243 passed**；`ruff check app tests` / `ruff format --check` 通过
+- 自动化回归：`cd backend && pytest -q` → **269 passed**；`ruff check app tests` / `ruff format --check` 通过
 
 ## 1. 三条 MVP 验收标准（`tests/test_mvp_acceptance.py`）
 
@@ -19,8 +19,8 @@
 
 | 指标 | 目标（架构 5.2） | 实测 | 结论 |
 | --- | --- | --- | --- |
-| 上传解析（50 万行 / 20.73MB） | P95 < 5s | 3 次：0.361 / 0.301 / 0.303s，P95 **0.361s** | PASS |
-| 分析步骤（50 万行，20 并发） | P95 < 30s，无超时死锁 | 20 次全部 succeeded，P95 **0.307s**，墙钟 0.316s，失败 0 | PASS |
+| 上传解析（50 万行 / 20.73MB） | P95 < 5s | 3 次：0.554 / 0.343 / 0.325s，P95 **0.554s** | PASS |
+| 分析步骤（50 万行，20 并发） | P95 < 30s，无超时死锁 | 20 次全部 succeeded，P95 **0.285s**，墙钟 0.290s，失败 0 | PASS |
 | 单步超时降级 | 超时即降级、进程不卡死 | 1s 注入超时：`status=timeout`，1.02s 返回明确降级错误 | PASS |
 
 压测过程中发现并修复的并发缺陷：
@@ -37,7 +37,7 @@
   `session.template_run` / `session.export` / `session.share`。
 - 审计摘要只含元信息（文件名、大小、行数、plan_id、intent、步骤数、格式等），**不落数据原文**；
   用例用哨兵单元格值断言审计序列化结果中不出现。
-- append-only：`audit_logs` 增加 SQLite `BEFORE UPDATE/DELETE` 触发器（迁移 `0004_audit_guards`），
+- append-only：`audit_logs` 增加 SQLite `BEFORE UPDATE/DELETE` 触发器（迁移 `0005_audit_guards`），
   ORM 层同时拦截误改/误删；原始 SQL 篡改同样被数据库拒绝。
 
 ## 4. 配额与成本复核（`tests/test_llm_resilience.py` / `tests/test_result_cache.py`）

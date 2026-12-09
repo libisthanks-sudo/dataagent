@@ -100,6 +100,7 @@ class TemplatePlanner:
         question: str,
         dataset: DatasetProfile,
         filters: list[dict[str, object]] | None = None,
+        metric_context: str | None = None,
     ) -> TemplatePlanResult:
         text = str(question or "").strip()
         if not text:
@@ -107,7 +108,7 @@ class TemplatePlanner:
         table = self._pick_table(text, dataset)
         notes: list[str] = []
 
-        metric = self._pick_metric(text, table)
+        metric = self._pick_metric(text, table, metric_context)
         time_column = self._pick_time_column(table)
         dimensions = self._pick_dimensions(text, table, time_column)
 
@@ -120,8 +121,9 @@ class TemplatePlanner:
             step_index += 1
             return step_id
 
-        # 多轮下钻：继承会话 filter 栈
-        inherited = self._inherited_filters(filters or [], table, text)
+        # 多轮下钻：继承会话 filter 栈。归因/变化类追问不继承时间筛选
+        # （筛选后可能只剩 1 个周期，上一周期为空 → 整期值会被误当成变化额）。
+        inherited = self._inherited_filters(filters or [], table, text, notes)
         for condition in inherited:
             steps.append(FilterStep(id=next_id(), type="filter", condition=condition))
         # 本轮问题里点名的类别值（如「华东」「电商」）也落成 filter，
@@ -129,12 +131,14 @@ class TemplatePlanner:
         for condition in self._mentioned_value_filters(text, table, inherited):
             steps.append(FilterStep(id=next_id(), type="filter", condition=condition))
 
-        # 1) 多轮追问：已有筛选上下文 + 下钻措辞 → 在已筛选子集上继续分解
+        # 1) 多轮追问：已有筛选上下文 + 下钻措辞 → 在已筛选子集上继续分解。
+        # 若继承筛选被全部丢弃（只有时间筛选且本轮是「变化」追问），则交给
+        # 下方的异动归因分支：在全部历史周期上重新检测异动并做贡献分解。
         if inherited and self._is_drill_context(text, dimensions, metric):
             return self._build_drilldown(
                 text=text,
                 table=table,
-                metric=self._pick_additive_metric(text, table) or metric,
+                metric=metric,
                 time_column=time_column,
                 dimensions=dimensions,
                 steps=steps,
@@ -142,11 +146,11 @@ class TemplatePlanner:
                 notes=notes,
             )
 
-        # 2) 异动归因
-        if any(hint in text for hint in _INSIGHT_HINTS) and metric is not None:
-            if metric.metric_kind != "summable" and _mention_score(text, metric) > 0:
-                # 点名了均值/比率指标：只做异动检测（avg 口径），不静默换成别的指标；
-                # 贡献度分解对非可加指标不成立，明确提示改用可加口径。
+        # 2) 异动归因（含「掉的/降的」等口语化变化问法）
+        if _is_change_question(text) and metric is not None:
+            if metric.metric_kind != "summable":
+                # 均值/比率指标（含从会话上下文继承的）：只做异动检测（avg 口径），
+                # 不静默换成别的指标；贡献度分解对非可加指标不成立，明确提示。
                 notes.append(
                     f"「{metric.name}」的指标类型是 {metric.metric_kind}，不满足可加性；"
                     "本次仅输出异动检测，贡献度分解请改用可加指标（金额/数量）。"
@@ -362,8 +366,18 @@ class TemplatePlanner:
             step_index += 1
             return step_id
 
-        # 引导式模板是显式入口：无条件继承会话筛选上下文
-        for condition in self._stack_filters(filters or [], table):
+        # 引导式模板是显式入口：默认继承会话筛选上下文；但归因模板不继承
+        # 时间筛选（否则筛选后只剩 1 个周期，整期收入会被误当成变化额）。
+        inherited = self._stack_filters(filters or [], table)
+        if template_id == "anomaly_attribution":
+            without_time = self._stack_filters(filters or [], table, include_temporal=False)
+            if len(without_time) < len(inherited):
+                notes.append(
+                    "上一轮的时间筛选未继承到归因：继承后只剩 1 个周期会失去对照，"
+                    "本次按全部历史周期对比最近两期。"
+                )
+            inherited = without_time
+        for condition in inherited:
             steps.append(FilterStep(id=next_id(), type="filter", condition=condition))
 
         if template_id == "overview_total":
@@ -564,6 +578,13 @@ class TemplatePlanner:
         """多轮追问：在已筛选子集上按新维度继续拆解。"""
         dims = dimensions or self._default_dimensions(table, time_column)
         delta_question = any(hint in text for hint in _DELTA_HINTS)
+        if delta_question and metric is not None and metric.metric_kind != "summable":
+            # 继承到的均值/比率指标同样不能静默换成可加指标：明确提示后
+            # 按 avg 口径下钻，只展示成员分布，不做贡献度分解。
+            notes.append(
+                f"「{metric.name}」的指标类型是 {metric.metric_kind}，不满足可加性；"
+                "本次按均值口径下钻，不输出贡献度分解，也未切换到其他指标。"
+            )
         if (
             delta_question
             and metric is not None
@@ -652,7 +673,9 @@ class TemplatePlanner:
                 return column
         return None
 
-    def _pick_metric(self, text: str, table: TableInfo) -> ColumnInfo | None:
+    def _pick_metric(
+        self, text: str, table: TableInfo, metric_context: str | None = None
+    ) -> ColumnInfo | None:
         candidates = self._metric_columns(table)
         if not candidates:
             return None
@@ -664,7 +687,12 @@ class TemplatePlanner:
         if scored:
             scored.sort(key=lambda item: (-item[0], item[1].metric_kind != "summable"))
             return scored[0][1]
-        # 没点名指标：优先唯一可加指标，其次第一个指标列
+        # 没点名指标：继承会话上一轮的分析指标（多轮追问不得静默换指标）
+        if metric_context:
+            column, _ = table.resolve_column(metric_context)
+            if column is not None and column.semantic_type == "metric":
+                return column
+        # 无上下文：优先唯一可加指标，其次第一个指标列
         summable = [column for column in candidates if column.metric_kind == "summable"]
         if len(summable) == 1:
             return summable[0]
@@ -744,21 +772,38 @@ class TemplatePlanner:
         filters: list[dict[str, object]],
         table: TableInfo,
         text: str,
+        notes: list[str] | None = None,
     ) -> list[FilterCondition]:
         if not any(hint in text for hint in _CARRY_HINTS):
             return []
-        return self._stack_filters(filters, table)
+        change_question = _is_change_question(text)
+        all_filters = self._stack_filters(filters, table)
+        inherited = (
+            self._stack_filters(filters, table, include_temporal=False)
+            if change_question
+            else all_filters
+        )
+        if change_question and len(inherited) < len(all_filters) and notes is not None:
+            notes.append(
+                "上一轮的时间筛选未继承到本次归因：继承后只剩 1 个周期会失去对照，"
+                "本次按全部历史周期对比最近两期。"
+            )
+        return inherited
 
     @staticmethod
     def _stack_filters(
         filters: list[dict[str, object]],
         table: TableInfo,
+        *,
+        include_temporal: bool = True,
     ) -> list[FilterCondition]:
         inherited: list[FilterCondition] = []
         for item in filters:
             column_name = str(item.get("column") or "")
             column, _ = table.resolve_column(column_name)
             if column is None:
+                continue
+            if column.is_temporal and not include_temporal:
                 continue
             try:
                 inherited.append(
@@ -814,6 +859,11 @@ class TemplatePlanner:
 # ---------------------------------------------------------------------------
 # 模块级工具
 # ---------------------------------------------------------------------------
+
+
+def _is_change_question(text: str) -> bool:
+    """是否为「变化/为什么」类问题（含口语化的「掉的/降的」）。"""
+    return any(hint in text for hint in (*_INSIGHT_HINTS, *_DELTA_HINTS))
 
 
 def _period_count(column: ColumnInfo | None) -> int:

@@ -124,6 +124,51 @@ def test_detect_zero_base_notes_undefined_change_rate() -> None:
     assert any("基数为 0" in note for note in detection["notes"])
 
 
+def test_detect_picks_latest_period_by_value_not_row_order() -> None:
+    """回归高 1：最新周期按 period 值取，不能依赖数组末行（展示层可能重排）。"""
+    rows = _anomaly_rows([100, 120, 80, 500])
+    rows.reverse()  # 最新周期 2026-04=500 被放到最前面
+    detection = _service().detect(_result(rows, step_type="anomaly_detect"), period_count=4)
+    assert detection["latest"]["period"] == "2026-04"
+    assert detection["latest"]["value"] == 500
+    assert detection["latest"]["is_anomaly"] is True
+
+
+def test_attribute_degrades_when_filtered_period_count_is_one() -> None:
+    """回归高 3：筛选后只剩 1 个周期时不得把整期值当变化贡献。"""
+    rows = [
+        {
+            "dimension": "区域",
+            "member": "华东",
+            "current_value": 605476.95,
+            "previous_value": 0,
+            "delta": 605476.95,
+            "contribution": 1.0,
+            "dimension_delta": 605476.95,
+            "dimension_gross": 605476.95,
+            "period_count": 1,
+        },
+        {
+            "dimension": "区域",
+            "member": "华南",
+            "current_value": 0,
+            "previous_value": 0,
+            "delta": 0,
+            "contribution": 0,
+            "dimension_delta": 605476.95,
+            "dimension_gross": 605476.95,
+            "period_count": 1,
+        },
+    ]
+    attribution = _service().attribute(_result(rows), metric="收入", period_count=1)
+    assert attribution.degraded is True
+    assert attribution.period_count == 1
+    assert attribution.total_delta == 0
+    assert attribution.dimension_ranking == []
+    assert attribution.recommended_dimension is None
+    assert any("无法构成时间对比" in note for note in attribution.notes)
+
+
 # ---------------------------------------------------------------------------
 # 贡献度分解
 # ---------------------------------------------------------------------------
