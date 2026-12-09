@@ -27,7 +27,13 @@ from app.api.routes import health as health_routes
 from app.api.routes import sessions as session_routes
 from app.api.routes import share as share_routes
 from app.config import Settings, get_settings
-from app.db import Base, build_engine, build_session_factory, prepare_database_dir
+from app.db import (
+    Base,
+    build_engine,
+    build_session_factory,
+    install_audit_guards,
+    prepare_database_dir,
+)
 from app.domain.execution import ExecutionServiceImpl
 from app.domain.ingestion.service import IngestionServiceImpl
 from app.domain.insight import InsightServiceImpl
@@ -59,6 +65,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     session_factory = build_session_factory(engine)
     if settings.auto_create_tables:
         Base.metadata.create_all(engine)
+    install_audit_guards(engine)
 
     storage = LocalStorage(settings.storage_dir)
     semantics = SemanticsServiceImpl(settings)
@@ -93,7 +100,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         job_manager.bind_loop(asyncio.get_running_loop())
         _recover_interrupted_jobs(session_factory)
-        yield
+        # LLM 熔断后的定时探测（仅在配置了 LLM 时启动）
+        orchestrator.start_llm_probe_loop()
+        try:
+            yield
+        finally:
+            orchestrator.stop_llm_probe_loop()
 
     app = FastAPI(
         title="dataagent API",

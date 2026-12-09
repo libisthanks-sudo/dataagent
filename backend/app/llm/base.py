@@ -27,6 +27,13 @@ class LLMError(Exception):
         self.status_code = status_code
 
 
+class LLMUnavailableError(LLMError):
+    """熔断打开期间的快速失败：不发起真实调用，直接走引导式降级。"""
+
+    def __init__(self, message: str = "LLM 熔断中，已切换引导式降级") -> None:
+        super().__init__(message, retryable=False)
+
+
 def extract_json_object(text: str) -> dict[str, Any]:
     """从模型输出中提取 JSON 对象（容忍 ```json 围栏与前后说明文字）。"""
     cleaned = _JSON_FENCE.sub("", str(text or "").strip()).strip()

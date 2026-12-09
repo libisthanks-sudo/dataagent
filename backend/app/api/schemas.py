@@ -166,6 +166,10 @@ class CapabilitiesOut(BaseModel):
     mode: str
     retry_after_seconds: int = 0
     last_error: str | None = None
+    # P3 加固：熔断状态、估算 token 用量、结果缓存命中统计（只增不改）
+    llm_state: str = "closed"
+    usage: dict[str, int] = Field(default_factory=dict)
+    result_cache: dict[str, int] = Field(default_factory=dict)
 
 
 class GuidedTemplateOut(BaseModel):

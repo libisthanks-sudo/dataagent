@@ -503,8 +503,15 @@ P2 增补字段（只增不改，旧客户端可忽略）：
 
 ```json
 { "llm_configured": true, "llm_available": false, "mode": "guided",
-  "retry_after_seconds": 42, "last_error": "upstream timeout" }
+  "retry_after_seconds": 42, "last_error": "upstream timeout",
+  "llm_state": "open",
+  "usage": { "calls": 12, "retries": 1, "failed_calls": 2,
+             "input_tokens_est": 3200, "output_tokens_est": 640 },
+  "result_cache": { "hits": 3, "misses": 5 } }
 ```
+
+`llm_state` 为 `closed / open / half_open`；`usage` 是进程内估算 token 用量（不含提示词原文，
+仅计数）；`result_cache` 是结果缓存命中统计。三者均为 P3 向后兼容新增。
 
 `GET /api/sessions/{session_id}/templates` → 上述字段 + `templates`：
 
@@ -538,3 +545,4 @@ LLM 恢复后 `capabilities.llm_available` 变为 `true`，前端自动切回对
 | 2026-12-09 | v1.0 | P0 冻结：认证、数据集上传/列表/详情/画像/删除；会话与洞察接口面冻结待实现 |
 | 2026-12-09 | v1.1 | P1 实现会话/消息/确认/SSE/轨迹；新增会话详情与 `PATCH /api/sessions/{id}`（向后兼容新增）；新增错误码 `SESSION_NOT_FOUND` / `DATASET_NOT_READY` / `PLAN_INVALID` / `PLAN_FAILED`；计划步骤新增 `sql` 字段（只增不改） |
 | 2026-12-09 | v1.2 | QA（LIBI-10）：消息/确认响应新增 `stream_from`（SSE 起点，修复多轮对话重放旧 `done` 导致事件流提前关闭）；P2 实现导出/分享/回放；SSE `result` 新增 `step_type`，`charts.type` 新增 `waterfall`，`done` 新增 `insights` / `suggestions`；新增 `GET /api/sessions/{id}/capabilities`、`GET/POST /api/sessions/{id}/templates…`、`GET /api/share/{token}`（向后兼容新增）；新增错误码 `INSUFFICIENT_PERIODS` / `EXPORT_EMPTY` |
+| 2026-12-09 | v1.3 | P3 加固：`capabilities` 新增 `llm_state` / `usage` / `result_cache`（向后兼容新增）；审计表改为数据库级 append-only（无 API 变更）；LLM 瞬时故障重试 1 次、熔断后定时探测恢复 |

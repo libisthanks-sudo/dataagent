@@ -18,7 +18,6 @@ import json
 import logging
 import secrets
 import threading
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -68,7 +67,8 @@ from app.errors import (
 )
 from app.jobs.events import SessionEventBus
 from app.jobs.pool import JobManager
-from app.llm.base import LLMError
+from app.llm.base import LLMError, LLMUnavailableError, estimate_tokens
+from app.llm.health import LLMCircuitBreaker
 from app.models.entities import (
     ChatMessage,
     ChatSession,
@@ -157,11 +157,18 @@ class OrchestratorServiceImpl:
         self.job_manager = job_manager or JobManager()
         self.context_builder = ContextBuilder(settings)
         self.template_planner = TemplatePlanner(settings)
-        # LLM 熔断状态（进程内；状态机不落库，重启后重新探测）
-        self._llm_lock = threading.Lock()
-        self._llm_failures = 0
-        self._llm_open_until = 0.0
-        self._llm_last_error: str | None = None
+        # LLM 熔断 / 重试 / 用量计量（P3 加固；进程内状态，重启后重新探测）
+        self._llm_breaker = LLMCircuitBreaker(
+            failure_threshold=settings.llm_circuit_failures,
+            cooldown_seconds=settings.llm_circuit_cooldown_seconds,
+            max_retries=settings.llm_retry_attempts,
+        )
+        self._llm_probe_stop = threading.Event()
+        self._llm_probe_thread: threading.Thread | None = None
+        # 结果缓存命中统计（P3 成本可观测性）
+        self._cache_lock = threading.Lock()
+        self._cache_hits = 0
+        self._cache_misses = 0
 
     # ==================================================================
     # 会话
@@ -202,6 +209,14 @@ class OrchestratorServiceImpl:
             if preview_enabled is not None:
                 chat.preview_enabled = bool(preview_enabled)
             db.commit()
+            if preview_enabled is not None:
+                self.platform.audit(
+                    user_id=user.id,
+                    action="session.update",
+                    resource_type="session",
+                    resource_id=chat.id,
+                    summary={"preview_enabled": bool(preview_enabled)},
+                )
             return _session_dict(chat)
 
     def session_payload(self, user: UserIdentity, session_id: str) -> dict[str, Any]:
@@ -515,6 +530,7 @@ class OrchestratorServiceImpl:
         if len(content) > 2000:
             raise AppError("问题过长（上限 2000 字）", code="BAD_REQUEST", status_code=400)
 
+        # 1) 只读取上下文（短事务）：LLM 计划生成期间绝不持有数据库写事务
         with self.session_factory() as db:  # type: Session
             chat = self._load_session(db, user.id, session_id)
             dataset = self._load_dataset(db, chat.dataset_id)
@@ -523,20 +539,27 @@ class OrchestratorServiceImpl:
             history = self._recent_history(db, chat.id)
             filters = list(chat.filters or [])
             metric_context = chat.metric_context
+            chat_id = chat.id
+            dataset_id = dataset.id
+            dataset_version = chat.dataset_version
 
-            user_message = ChatMessage(session_id=chat.id, role="user", content=content)
+        plan, degraded, notes = self._generate_plan(
+            content, profile, profile_dict, history, filters, metric_context
+        )
+        plan_data = plan_to_dict(plan)
+        compiled = self.execution.compile(plan_data, profile_dict)
+        preview = self.trust.preview_policy(chat_id, plan_data)
+        status = "pending_confirmation" if preview else "confirmed"
+
+        # 2) 持久化消息 / 计划 / job（短事务）
+        with self.session_factory() as db:  # type: Session
+            chat = db.get(ChatSession, chat_id)
+            assert chat is not None
+            user_message = ChatMessage(session_id=chat_id, role="user", content=content)
             db.add(user_message)
             db.flush()
-
-            plan, degraded, notes = self._generate_plan(
-                content, profile, profile_dict, history, filters, metric_context
-            )
-            plan_data = plan_to_dict(plan)
-            compiled = self.execution.compile(plan_data, profile_dict)
-            preview = self.trust.preview_policy(chat.id, plan_data)
-            status = "pending_confirmation" if preview else "confirmed"
             plan_record = PlanRecord(
-                session_id=chat.id,
+                session_id=chat_id,
                 message_id=user_message.id,
                 intent=plan.intent,
                 status=status,
@@ -551,7 +574,7 @@ class OrchestratorServiceImpl:
             if preview:
                 db.add(
                     ChatMessage(
-                        session_id=chat.id,
+                        session_id=chat_id,
                         role="assistant",
                         content="已生成分析计划，请确认后执行。",
                         plan_id=plan_record.id,
@@ -568,14 +591,33 @@ class OrchestratorServiceImpl:
                 job = self._create_job(db, chat, plan_record)
                 job_id = job.id
             db.commit()
+            message_id = user_message.id
+            plan_id = plan_record.id
+
+        # 审计只记操作元信息：不记录用户问题原文与任何数据行
+        self.platform.audit(
+            user_id=user.id,
+            action="session.message",
+            resource_type="session",
+            resource_id=chat_id,
+            summary={
+                "dataset_id": dataset_id,
+                "dataset_version": dataset_version,
+                "plan_id": plan_id,
+                "intent": plan.intent,
+                "step_count": len(plan.steps),
+                "preview_required": preview,
+                "degraded": degraded,
+            },
+        )
 
         self.event_bus.publish(
-            chat.id,
+            chat_id,
             "plan_ready",
             {
-                "id": plan_record.id,
+                "id": plan_id,
                 "status": status,
-                "message_id": user_message.id,
+                "message_id": message_id,
                 "degraded": degraded,
                 "notes": notes,
                 **plan_preview(plan, compiled),
@@ -585,9 +627,9 @@ class OrchestratorServiceImpl:
         # （上一轮的 done 会让新连接立即关闭，多轮对话因此失效）。
         stream_from = self.event_bus.current_seq(chat.id)
         if not preview:
-            self._submit(plan_record.id, job_id)
+            self._submit(plan_id, job_id)
         return {
-            "message_id": user_message.id,
+            "message_id": message_id,
             "plan": preview_payload,
             "job_id": job_id,
             "degraded": degraded,
@@ -625,6 +667,13 @@ class OrchestratorServiceImpl:
                 self.event_bus.publish(
                     chat.id, "done", {"plan_id": plan_record.id, "status": "cancelled"}
                 )
+                self.platform.audit(
+                    user_id=user.id,
+                    action="plan.cancel",
+                    resource_type="plan",
+                    resource_id=plan_record.id,
+                    summary={"session_id": chat.id},
+                )
                 return {
                     "status": "cancelled",
                     "plan_id": plan_record.id,
@@ -646,8 +695,20 @@ class OrchestratorServiceImpl:
             plan_record.status = "confirmed"
             job = self._create_job(db, chat, plan_record)
             job_id = job.id
+            step_count = len(plan_record.plan.get("steps") or [])
             db.commit()
 
+        self.platform.audit(
+            user_id=user.id,
+            action="plan.confirm",
+            resource_type="plan",
+            resource_id=plan_record.id,
+            summary={
+                "session_id": session_id,
+                "edited": steps is not None,
+                "step_count": step_count,
+            },
+        )
         # 执行事件的起点：客户端从这里之后接入 SSE（跳过历史 done，支持多轮对话）。
         stream_from = self.event_bus.current_seq(session_id)
         self._submit(plan_record.id, job_id)
@@ -670,6 +731,11 @@ class OrchestratorServiceImpl:
         question = context.question
 
         cached = self.platform.cache_get(context.cache_key)
+        with self._cache_lock:
+            if cached is not None:
+                self._cache_hits += 1
+            else:
+                self._cache_misses += 1
         try:
             if cached:
                 results = [ExecutionStepResult(**item) for item in cached]
@@ -749,7 +815,9 @@ class OrchestratorServiceImpl:
                 return None
             step_payloads = _step_payloads(plan)
             question = self._last_user_question(db, chat.id)
-            cache_key = f"exec:{dataset.id}:v{chat.dataset_version}:{plan_hash(_executable(plan))}"
+            cache_key = _execution_cache_key(
+                dataset.id, chat.dataset_version, plan_hash(_executable(plan))
+            )
             db.commit()
             return _ExecutionContext(
                 plan=plan,
@@ -1096,12 +1164,13 @@ class OrchestratorServiceImpl:
                 plan = self._llm_plan(
                     question, profile, profile_dict, history, filters, metric_context
                 )
-                self._mark_llm_success()
                 return plan, False, notes
             except (LLMError, PlanValidationError, PlanGenerationError) as exc:
                 logger.warning("LLM 计划生成失败，降级模板：%s", _brief(exc))
-                self._mark_llm_failure(exc)
-                notes.append("LLM 计划生成不可用，已切换到规则模板：" + _brief(exc))
+                if isinstance(exc, LLMUnavailableError):
+                    notes.append("LLM 熔断中，已进入引导式降级；恢复后会自动切回对话模式。")
+                else:
+                    notes.append("LLM 计划生成不可用，已切换到规则模板：" + _brief(exc))
                 return self._template_plan(
                     question,
                     profile,
@@ -1190,8 +1259,14 @@ class OrchestratorServiceImpl:
                     repair_note=repair_note,
                     metric_context=metric_context,
                 )
-            response = self.llm.complete(
-                messages, json_schema=AnalysisPlan.model_json_schema(), budget=budget
+            response = self._invoke_llm(
+                lambda payload, _budget=budget: self.llm.complete(  # type: ignore[union-attr]
+                    payload,
+                    json_schema=AnalysisPlan.model_json_schema(),
+                    budget=_budget,
+                ),
+                messages,
+                budget=budget,
             )
             try:
                 plan = parse_plan_for_user(response)
@@ -1207,40 +1282,111 @@ class OrchestratorServiceImpl:
     # 引导式模板与 LLM 健康状态
     # ==================================================================
     def llm_status(self) -> dict[str, Any]:
-        """当前 LLM 可用性（引导式降级模式由前端据此切换）。"""
-        now = time.monotonic()
-        with self._llm_lock:
-            retry_after = max(0, round(self._llm_open_until - now))
-            available = self.llm is not None and retry_after == 0
-            return {
-                "llm_configured": self.llm is not None,
-                "llm_available": available,
-                "mode": "assistant" if available else "guided",
-                "retry_after_seconds": retry_after,
-                "last_error": self._llm_last_error if not available else None,
-            }
+        """当前 LLM 可用性 / 熔断状态 / 用量与结果缓存统计（前端据此切换模式）。"""
+        snapshot = self._llm_breaker.snapshot()
+        available = self.llm is not None and bool(snapshot["available"])
+        with self._cache_lock:
+            cache_stats = {"hits": self._cache_hits, "misses": self._cache_misses}
+        return {
+            "llm_configured": self.llm is not None,
+            "llm_available": available,
+            "mode": "assistant" if available else "guided",
+            "retry_after_seconds": int(snapshot["retry_after_seconds"]),
+            "last_error": snapshot["last_error"] if not available else None,
+            "llm_state": str(snapshot["state"]),
+            "usage": dict(snapshot["usage"]),
+            "result_cache": cache_stats,
+        }
 
     def _llm_available(self) -> bool:
-        return bool(self.llm_status()["llm_available"])
+        return self.llm is not None and self._llm_breaker.is_available()
 
-    def _mark_llm_success(self) -> None:
-        with self._llm_lock:
-            self._llm_failures = 0
-            self._llm_open_until = 0.0
-            self._llm_last_error = None
+    # ------------------------------------------------------------------
+    # LLM 调用：输入预算兜底 + 瞬时故障重试 1 次 + 熔断/用量计量
+    # ------------------------------------------------------------------
+    def _invoke_llm(
+        self,
+        call: Any,
+        messages: list[dict[str, str]],
+        *,
+        budget: dict[str, int],
+    ) -> Any:
+        """执行一次 LLM 调用（含一次重试）；熔断打开时快速失败走模板降级。"""
+        fitted = self.context_builder.fit_input_budget(
+            messages, int(budget.get("input_tokens", self.settings.llm_input_token_budget))
+        )
+        if not self._llm_breaker.acquire():
+            raise LLMUnavailableError()
+        input_tokens = self.context_builder.estimated_tokens(fitted)
+        attempts = 0
+        while True:
+            self._llm_breaker.record_attempt()
+            try:
+                value = call(fitted)
+            except LLMError as exc:
+                self._llm_breaker.record_failure(exc)
+                if exc.retryable and self._llm_breaker.allow_retry(attempts):
+                    attempts += 1
+                    logger.info("LLM 调用瞬时失败，重试一次：%s", _brief(exc))
+                    continue
+                raise
+            except Exception:
+                # 非 LLM 异常（编程错误等）：归还探测名额，避免熔断器卡在半开
+                self._llm_breaker.abort_probe()
+                raise
+            self._llm_breaker.record_success()
+            output_text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+            self._llm_breaker.record_usage(
+                input_tokens=input_tokens,
+                output_tokens=estimate_tokens(output_text),
+            )
+            return value
 
-    def _mark_llm_failure(self, exc: Exception) -> None:
-        with self._llm_lock:
-            self._llm_failures += 1
-            self._llm_last_error = _brief(exc)
-            if self._llm_failures >= max(1, self.settings.llm_circuit_failures):
-                self._llm_open_until = time.monotonic() + self.settings.llm_circuit_cooldown_seconds
-                logger.warning(
-                    "LLM 连续失败 %s 次，熔断 %ss：%s",
-                    self._llm_failures,
-                    self.settings.llm_circuit_cooldown_seconds,
-                    self._llm_last_error,
-                )
+    # ------------------------------------------------------------------
+    # 熔断定时探测：冷却期结束后主动探测一次，成功后自动切回对话模式
+    # ------------------------------------------------------------------
+    def probe_llm(self) -> bool:
+        """探测 LLM 是否恢复；返回是否恢复成功（无 LLM / 无需探测时为 False）。"""
+        if self.llm is None or not self._llm_breaker.needs_probe():
+            return False
+        probe_budget = {"input_tokens": 32, "output_tokens": 8}
+        try:
+            self._invoke_llm(
+                lambda payload: self.llm.complete_text(payload, budget=probe_budget),  # type: ignore[union-attr]
+                [{"role": "user", "content": "ping"}],
+                budget=probe_budget,
+            )
+        except LLMError as exc:
+            logger.info("LLM 熔断探测失败，继续保持引导式降级：%s", _brief(exc))
+            return False
+        logger.info("LLM 熔断探测成功，已恢复对话模式")
+        return True
+
+    def start_llm_probe_loop(self) -> None:
+        """启动后台定时探测线程（仅在配置了 LLM 时由应用启动钩子调用）。"""
+        if self.llm is None or (self._llm_probe_thread and self._llm_probe_thread.is_alive()):
+            return
+        interval = max(1.0, float(self.settings.llm_probe_interval_seconds))
+        self._llm_probe_stop.clear()
+
+        def _loop() -> None:
+            while not self._llm_probe_stop.wait(interval):
+                try:
+                    self.probe_llm()
+                except Exception:  # pragma: no cover - 探测线程自愈
+                    logger.exception("LLM 熔断探测线程异常")
+
+        self._llm_probe_thread = threading.Thread(
+            target=_loop, name="llm-circuit-probe", daemon=True
+        )
+        self._llm_probe_thread.start()
+
+    def stop_llm_probe_loop(self) -> None:
+        self._llm_probe_stop.set()
+        thread = self._llm_probe_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+        self._llm_probe_thread = None
 
     def capabilities(self, user: UserIdentity, session_id: str) -> dict[str, Any]:
         with self.session_factory() as db:  # type: Session
@@ -1326,6 +1472,18 @@ class OrchestratorServiceImpl:
             plan_id = plan_record.id
             chat_id = chat.id
 
+        self.platform.audit(
+            user_id=user.id,
+            action="session.template_run",
+            resource_type="session",
+            resource_id=chat_id,
+            summary={
+                "template_id": template_id,
+                "plan_id": plan_id,
+                "step_count": len(plan_data.get("steps") or []),
+                "preview_required": preview,
+            },
+        )
         self.event_bus.publish(
             chat_id,
             "plan_ready",
@@ -1376,19 +1534,21 @@ class OrchestratorServiceImpl:
                     results=[_result_payload(result) for result in usable],
                     notes=notes,
                 )
-                text = self.llm.complete_text(
+                budget = {
+                    "input_tokens": self.settings.llm_input_token_budget,
+                    "output_tokens": self.settings.llm_output_token_budget,
+                }
+                text = self._invoke_llm(
+                    lambda payload, _budget=budget: self.llm.complete_text(  # type: ignore[union-attr]
+                        payload, budget=_budget
+                    ),
                     messages,
-                    budget={
-                        "input_tokens": self.settings.llm_input_token_budget,
-                        "output_tokens": self.settings.llm_output_token_budget,
-                    },
+                    budget=budget,
                 )
-                self._mark_llm_success()
                 if text and text.strip():
                     return text.strip()
             except LLMError as exc:
                 logger.warning("LLM 结论合成失败，使用规则摘要：%s", _brief(exc))
-                self._mark_llm_failure(exc)
                 notes.append("LLM 回答合成失败，已使用规则摘要")
         if not usable:
             # S2 取数计划只有 export 步骤：结果行被排除在对话上下文之外，
@@ -1622,6 +1782,11 @@ class OrchestratorServiceImpl:
 # ---------------------------------------------------------------------------
 # 模块级工具
 # ---------------------------------------------------------------------------
+
+
+def _execution_cache_key(dataset_id: str, dataset_version: int, plan_digest: str) -> str:
+    """结果缓存键：数据集 + 数据集版本 + 可执行计划摘要（架构文档 2.6）。"""
+    return f"exec:{dataset_id}:v{dataset_version}:{plan_digest}"
 
 
 def parse_plan_for_user(data: Any) -> AnalysisPlan:

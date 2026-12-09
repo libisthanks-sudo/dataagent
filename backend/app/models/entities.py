@@ -18,6 +18,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    event,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -259,7 +260,11 @@ class Share(Base):
 
 
 class AuditLog(Base):
-    """append-only 审计日志（P0 起记录关键写操作，P3 补全覆盖）。"""
+    """append-only 审计日志（P0 起记录关键写操作，P3 补全覆盖）。
+
+    审计表只允许 INSERT：数据库层由 SQLite 触发器兜底（migrations/0004），
+    ORM 层由下方事件监听拦截误改/误删。
+    """
 
     __tablename__ = "audit_logs"
 
@@ -270,6 +275,14 @@ class AuditLog(Base):
     resource_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     summary: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+def _reject_audit_mutation(*_args: Any, **_kwargs: Any) -> None:
+    raise RuntimeError("audit_logs 为 append-only，禁止更新或删除")
+
+
+event.listen(AuditLog, "before_update", _reject_audit_mutation)
+event.listen(AuditLog, "before_delete", _reject_audit_mutation)
 
 
 class Job(Base):
