@@ -1,0 +1,72 @@
+"""FastAPI 依赖注入。"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from typing import Annotated
+
+from fastapi import Depends, Request
+from sqlalchemy.orm import Session
+
+from app.config import Settings
+from app.domain.interfaces import UserIdentity
+from app.domain.platform.auth import LocalAuthProvider
+from app.domain.platform.service import PlatformServiceImpl
+from app.errors import NotFoundError, UnauthorizedError
+from app.models.entities import Dataset
+
+
+def get_settings(request: Request) -> Settings:
+    return request.app.state.settings
+
+
+def get_db(request: Request) -> Iterator[Session]:
+    session: Session = request.app.state.session_factory()
+    try:
+        yield session
+    finally:
+        session.close()
+
+
+def get_auth(request: Request) -> LocalAuthProvider:
+    return request.app.state.auth
+
+
+def get_platform(request: Request) -> PlatformServiceImpl:
+    return request.app.state.platform
+
+
+def get_current_user(
+    request: Request,
+    auth: Annotated[LocalAuthProvider, Depends(get_auth)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> UserIdentity:
+    token = request.cookies.get(settings.session_cookie_name, "")
+    user = auth.resolve_session(token)
+    if user is None:
+        raise UnauthorizedError("请先登录")
+    return user
+
+
+DbSession = Annotated[Session, Depends(get_db)]
+CurrentUser = Annotated[UserIdentity, Depends(get_current_user)]
+Platform = Annotated[PlatformServiceImpl, Depends(get_platform)]
+SettingsDep = Annotated[Settings, Depends(get_settings)]
+
+
+def get_dataset(
+    dataset_id: str,
+    request: Request,
+    session: DbSession,
+    user: CurrentUser,
+    platform: Platform,
+) -> Dataset:
+    """加载数据集并执行文件级 ACL（全系统唯一强制点）。"""
+    dataset = session.get(Dataset, dataset_id)
+    if dataset is None:
+        raise NotFoundError("数据集不存在")
+    platform.check_access(user, owner_id=dataset.owner_id, dataset_id=dataset.id, mode="read")
+    return dataset
+
+
+DatasetDep = Annotated[Dataset, Depends(get_dataset)]
