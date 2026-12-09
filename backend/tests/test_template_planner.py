@@ -176,3 +176,17 @@ def test_compare_with_single_period_degrades_to_cross_section() -> None:
     assert result.plan.intent == "query"
     assert "compare_period" not in [step.type for step in result.plan.steps]
     assert "group_agg" in [step.type for step in result.plan.steps]
+
+
+def test_insight_on_ratio_metric_keeps_metric_and_skips_attribution() -> None:
+    dataset = build_dataset_profile(sales_profile_dict())
+    result = _planner().build("为什么利润率下降了", dataset)
+    assert [step.type for step in result.plan.steps] == ["anomaly_detect"]
+    anomaly = result.plan.steps[0]
+    assert anomaly.metric == "利润率"
+    assert anomaly.aggregation == "avg"
+    assert any("不满足可加性" in note for note in result.notes)
+    from app.domain.execution import ExecutionServiceImpl
+
+    service = ExecutionServiceImpl(Settings(database_url="sqlite:///:memory:"))
+    service.validate(result.plan.model_dump(mode="json"), sales_profile_dict())

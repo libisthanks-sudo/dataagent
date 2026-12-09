@@ -144,6 +144,24 @@ class TemplatePlanner:
 
         # 2) 异动归因
         if any(hint in text for hint in _INSIGHT_HINTS) and metric is not None:
+            if metric.metric_kind != "summable" and _mention_score(text, metric) > 0:
+                # 点名了均值/比率指标：只做异动检测（avg 口径），不静默换成别的指标；
+                # 贡献度分解对非可加指标不成立，明确提示改用可加口径。
+                notes.append(
+                    f"「{metric.name}」的指标类型是 {metric.metric_kind}，不满足可加性；"
+                    "本次仅输出异动检测，贡献度分解请改用可加指标（金额/数量）。"
+                )
+                return self._build_insight(
+                    table=table,
+                    metric=metric,
+                    time_column=time_column,
+                    dimensions=dimensions,
+                    steps=steps,
+                    next_id=next_id,
+                    notes=notes,
+                    aggregation="avg",
+                    allow_attribution=False,
+                )
             additive = self._pick_additive_metric(text, table)
             if additive is None:
                 raise PlanGenerationError(
@@ -442,6 +460,8 @@ class TemplatePlanner:
         steps: list[object],
         next_id: Any,
         notes: list[str],
+        aggregation: str = "sum",
+        allow_attribution: bool = True,
     ) -> TemplatePlanResult:
         """异动归因；周期不足 2 时降级为截面分布分析并明示。"""
         if time_column is None or _period_count(time_column) < 2:
@@ -470,10 +490,10 @@ class TemplatePlanner:
                 granularity=_granularity(time_column),
                 threshold=None,
                 method="ratio",
-                aggregation="sum",
+                aggregation=aggregation,
             )
         )
-        if attribute_dims:
+        if attribute_dims and allow_attribution:
             steps.append(
                 AttributeStep(
                     id=next_id(),
