@@ -4,7 +4,10 @@ import { api } from "./api/client";
 import { ChatPage } from "./pages/ChatPage";
 import { DatasetsPage } from "./pages/DatasetsPage";
 import { LoginPage } from "./pages/LoginPage";
+import { SharePage } from "./pages/SharePage";
 import type { Dataset, User } from "./types";
+
+const IS_SHARE_VIEW = window.location.pathname.startsWith("/share/");
 
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
@@ -12,6 +15,9 @@ export default function App() {
   const [chatDataset, setChatDataset] = useState<Dataset | null>(null);
 
   useEffect(() => {
+    if (IS_SHARE_VIEW) {
+      return;
+    }
     let cancelled = false;
     api
       .me()
@@ -49,6 +55,10 @@ export default function App() {
   function handleSessionExpired() {
     setUser(null);
     setChatDataset(null);
+  }
+
+  if (IS_SHARE_VIEW) {
+    return <SharePage />;
   }
 
   if (checking) {

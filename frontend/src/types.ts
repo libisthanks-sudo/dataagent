@@ -223,8 +223,149 @@ export interface TraceItem {
 }
 
 export interface ChartSpec {
-  type: "bar" | "line" | "table";
+  type: "bar" | "line" | "table" | "waterfall";
   option: Record<string, unknown>;
+}
+
+// ---------------------------------------------------------------------------
+// 洞察 / 引导式降级 / 导出分享（P2）
+// ---------------------------------------------------------------------------
+
+export interface AttributionContributor {
+  dimension: string;
+  member: string;
+  current_value: number | null;
+  previous_value: number | null;
+  delta: number;
+  contribution: number;
+}
+
+export interface DimensionRanking {
+  dimension: string;
+  importance: number;
+  dimension_delta: number;
+  gross_delta: number;
+  top_member: string | null;
+  top_delta: number | null;
+  member_count: number;
+}
+
+export interface AttributionInsight {
+  metric: string;
+  period: string;
+  total_delta: number;
+  contributors: AttributionContributor[];
+  dimension_ranking: DimensionRanking[];
+  notes: string[];
+  recommended_dimension: string | null;
+  period_count: number;
+  metric_kind: string;
+}
+
+export interface AnomalyInsight {
+  degraded: boolean;
+  method: string;
+  threshold: number;
+  period_count: number;
+  latest: Record<string, unknown> | null;
+  anomaly_periods: string[];
+  notes: string[];
+  conclusion: string;
+}
+
+export interface Insights {
+  anomaly?: AnomalyInsight;
+  attribution?: AttributionInsight;
+  suggestions?: string[];
+}
+
+export interface GuidedTemplate {
+  id: string;
+  kind: "query" | "compare" | "attribution" | string;
+  title: string;
+  question: string;
+  description: string;
+}
+
+export interface Capabilities {
+  llm_configured: boolean;
+  llm_available: boolean;
+  mode: "assistant" | "guided" | string;
+  retry_after_seconds: number;
+  last_error?: string | null;
+}
+
+export interface TemplatesPayload extends Capabilities {
+  templates: GuidedTemplate[];
+}
+
+export interface TemplateRun {
+  message_id: string;
+  plan: PlanView | null;
+  job_id: string | null;
+  degraded: boolean;
+  notes: string[];
+  template_id: string;
+}
+
+export interface ShareCreate {
+  token: string;
+  url: string;
+  created_at: string;
+  dataset_version: number;
+}
+
+export interface ShareTraceItem extends TraceItem {
+  input_summary?: Record<string, unknown>;
+}
+
+export interface ShareReplayResult {
+  step_id: string;
+  step_type: string;
+  columns: string[];
+  rows: Array<Record<string, unknown>>;
+  row_count: number;
+  truncated: boolean;
+  status: string;
+  duration_ms: number;
+}
+
+export interface SharePayload {
+  token: string;
+  created_at: string;
+  dataset: {
+    id: string;
+    name: string;
+    version: number;
+    row_count: number;
+    table_count: number;
+  };
+  session: {
+    id: string;
+    title: string;
+    created_at: string;
+    dataset_version: number;
+  };
+  messages: Array<{ id: string; role: string; content: string; created_at: string }>;
+  plans: Array<{
+    id: string;
+    intent: string;
+    status: string;
+    created_at: string;
+    table?: string | null;
+    rationale?: string | null;
+    steps: PlanStepView[];
+  }>;
+  trace: ShareTraceItem[];
+  charts: Array<{ step_id: string; chart: ChartSpec }>;
+  replay: {
+    available: boolean;
+    verified: boolean;
+    plan_id?: string;
+    error?: string;
+    results: ShareReplayResult[];
+    charts: Array<{ step_id: string; chart: ChartSpec }>;
+  };
 }
 
 export interface StepRuntimeState {

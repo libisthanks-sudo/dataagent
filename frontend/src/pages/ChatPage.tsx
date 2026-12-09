@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 
-import { ApiError, api, errorMessage, sessionStreamUrl } from "../api/client";
+import { ApiError, api, errorMessage, saveBlob, sessionStreamUrl } from "../api/client";
 import { ChartView } from "../components/ChartView";
 import { PlanPreview } from "../components/PlanPreview";
 import { ResultTable } from "../components/ResultTable";
@@ -10,14 +10,17 @@ import { TracePanel } from "../components/TracePanel";
 import type {
   ChartSpec,
   Dataset,
+  GuidedTemplate,
+  Insights,
   PlanStepView,
   PlanView,
   Session,
+  ShareCreate,
   StepRuntimeState,
   TraceItem,
   User,
 } from "../types";
-import { formatDateTime } from "../utils";
+import { formatDateTime, formatNumber, formatPercent } from "../utils";
 
 interface ChatPageProps {
   user: User;
@@ -50,6 +53,7 @@ interface StepDoneData {
 
 interface ResultData {
   step_id: string;
+  step_type?: string;
   columns: string[];
   rows: unknown[][];
   total_rows: number;
@@ -70,13 +74,25 @@ interface MessageDeltaData {
 interface DoneData {
   status: string;
   notes?: string[];
+  insights?: Insights;
+  suggestions?: string[];
 }
 
 interface ErrorData {
   message: string;
 }
 
-const SUGGESTIONS = ["上月各渠道收入占比", "各区域收入", "总收入是多少"];
+const SUGGESTIONS = [
+  "上月各渠道收入占比",
+  "各区域收入",
+  "为什么收入下降了",
+  "总收入是多少",
+];
+const GUIDED_KIND_LABELS: Record<string, string> = {
+  query: "问数",
+  compare: "对比",
+  attribution: "异动归因",
+};
 
 function localId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -102,6 +118,12 @@ export function ChatPage({ user, dataset, onBack, onLogout, onSessionExpired }: 
   const [busy, setBusy] = useState(false);
   const [executing, setExecuting] = useState(false);
   const [input, setInput] = useState("");
+  const [insights, setInsights] = useState<Insights | null>(null);
+  const [resultStepType, setResultStepType] = useState<string | null>(null);
+  const [templates, setTemplates] = useState<GuidedTemplate[]>([]);
+  const [mode, setMode] = useState<"assistant" | "guided">("assistant");
+  const [exporting, setExporting] = useState<"xlsx" | "png" | null>(null);
+  const [share, setShare] = useState<ShareCreate | null>(null);
 
   const sessionRef = useRef<Session | null>(null);
   const sessionPromiseRef = useRef<Promise<Session> | null>(null);
@@ -174,6 +196,52 @@ export function ChatPage({ user, dataset, onBack, onLogout, onSessionExpired }: 
     [handleError],
   );
 
+  const loadTemplates = useCallback(async (sessionId: string, applyMode: boolean) => {
+    try {
+      const payload = await api.listTemplates(sessionId);
+      setTemplates(payload.templates);
+      if (applyMode) {
+        setMode(payload.mode === "guided" ? "guided" : "assistant");
+      }
+    } catch {
+      // 能力探测失败不阻断对话主链路
+    }
+  }, []);
+
+  const refreshTemplates = useCallback(
+    (sessionId: string) => loadTemplates(sessionId, true),
+    [loadTemplates],
+  );
+
+  useEffect(() => {
+    if (!session) {
+      return;
+    }
+    void refreshTemplates(session.id);
+  }, [session, refreshTemplates]);
+
+  // 引导式模式下轮询 LLM 健康状态：恢复后自动切回对话模式
+  useEffect(() => {
+    if (!session || mode !== "guided") {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      api
+        .getCapabilities(session.id)
+        .then((capabilities) => {
+          if (capabilities.llm_available) {
+            setMode("assistant");
+            setNotice("LLM 已恢复，已自动切回对话模式");
+            void refreshTemplates(session.id);
+          }
+        })
+        .catch(() => {
+          // 忽略轮询失败，下一轮继续探测
+        });
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [session, mode, refreshTemplates]);
+
   const openStream = useCallback(
     (sessionId: string) => {
       streamRef.current?.close();
@@ -227,6 +295,7 @@ export function ChatPage({ user, dataset, onBack, onLogout, onSessionExpired }: 
           truncated: data.truncated,
           totalRows: data.total_rows,
         });
+        setResultStepType(data.step_type ?? null);
       });
 
       on<ChartsData>("charts", (data) => {
@@ -253,6 +322,7 @@ export function ChatPage({ user, dataset, onBack, onLogout, onSessionExpired }: 
         source.close();
         streamRef.current = null;
         setExecuting(false);
+        setInsights(data.insights ?? null);
         const answer = finalAnswerRef.current.trim();
         if (answer) {
           setMessages((current) => [
@@ -297,6 +367,9 @@ export function ChatPage({ user, dataset, onBack, onLogout, onSessionExpired }: 
     setStepStates({});
     setChart(null);
     setResult(null);
+    setResultStepType(null);
+    setInsights(null);
+    setShare(null);
     setTraceItems([]);
     setMessages((existing) => [
       ...existing,
@@ -318,6 +391,11 @@ export function ChatPage({ user, dataset, onBack, onLogout, onSessionExpired }: 
       if (response.notes?.length) {
         setNotice(response.notes.join("；"));
       }
+      if (response.degraded) {
+        setMode("guided");
+        // 保留引导式模式展示，仅刷新模板列表；恢复探测由 capabilities 轮询负责
+        void loadTemplates(current.id, false);
+      }
     } catch (caught) {
       handleError(caught);
     } finally {
@@ -328,6 +406,88 @@ export function ChatPage({ user, dataset, onBack, onLogout, onSessionExpired }: 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     await sendMessage(input);
+  }
+
+  async function runGuidedTemplate(template: GuidedTemplate) {
+    const current = sessionRef.current;
+    if (!current || busy || executing) {
+      return;
+    }
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    setPlan(null);
+    setStepStates({});
+    setChart(null);
+    setResult(null);
+    setResultStepType(null);
+    setInsights(null);
+    setShare(null);
+    setTraceItems([]);
+    setMode("guided");
+    setMessages((existing) => [
+      ...existing,
+      { id: localId("user"), role: "user", content: template.question },
+    ]);
+    try {
+      const response = await api.runTemplate(current.id, template.id);
+      if (response.plan) {
+        setPlan(response.plan);
+        const initial: Record<string, StepRuntimeState> = {};
+        for (const step of response.plan.steps) {
+          initial[step.id] = { status: "pending" };
+        }
+        setStepStates(initial);
+      } else if (response.job_id) {
+        setExecuting(true);
+        openStream(current.id);
+      }
+      if (response.notes?.length) {
+        setNotice(response.notes.join("；"));
+      }
+    } catch (caught) {
+      handleError(caught);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleExport(format: "xlsx" | "png") {
+    const current = sessionRef.current;
+    if (!current || exporting) {
+      return;
+    }
+    setExporting(format);
+    setError(null);
+    try {
+      const { blob, filename } = await api.exportSession(current.id, format);
+      saveBlob(blob, filename);
+      setNotice(format === "xlsx" ? "已导出分析结果 Excel" : "已导出图表 PNG");
+    } catch (caught) {
+      handleError(caught);
+    } finally {
+      setExporting(null);
+    }
+  }
+
+  async function handleShare() {
+    const current = sessionRef.current;
+    if (!current) {
+      return;
+    }
+    try {
+      const created = await api.createShare(current.id);
+      setShare(created);
+      const url = `${window.location.origin}${created.url}`;
+      try {
+        await navigator.clipboard.writeText(url);
+        setNotice(`分享链接已复制：${url}`);
+      } catch {
+        setNotice(`分享链接：${url}`);
+      }
+    } catch (caught) {
+      handleError(caught);
+    }
   }
 
   async function confirmPlan() {
@@ -416,6 +576,15 @@ export function ChatPage({ user, dataset, onBack, onLogout, onSessionExpired }: 
               <span className="switch-knob" />
             </button>
           </label>
+          <button
+            type="button"
+            className="btn-text"
+            onClick={() => void handleShare()}
+            disabled={!session}
+            title="生成只读分享链接（回放视图）"
+          >
+            分享
+          </button>
           <span className="user-avatar" aria-hidden="true">
             {user.display_name.slice(0, 1).toUpperCase()}
           </span>
@@ -498,8 +667,16 @@ export function ChatPage({ user, dataset, onBack, onLogout, onSessionExpired }: 
             {chart || result ? (
               <section className="result-card">
                 <header className="result-head">
-                  <h3>分析结果</h3>
-                  {chart ? <span className="meta-chip">{chart.type === "line" ? "趋势图" : "对比图"}</span> : null}
+                  <h3>{resultStepType === "attribute" ? "证据表与贡献瀑布" : "分析结果"}</h3>
+                  {chart ? (
+                    <span className="meta-chip">
+                      {chart.type === "waterfall"
+                        ? "贡献瀑布图"
+                        : chart.type === "line"
+                          ? "趋势图"
+                          : "对比图"}
+                    </span>
+                  ) : null}
                 </header>
                 {chart ? <ChartView chart={chart} /> : null}
                 {result ? (
@@ -510,16 +687,147 @@ export function ChatPage({ user, dataset, onBack, onLogout, onSessionExpired }: 
                     totalRows={result.totalRows}
                   />
                 ) : null}
-                {!traceOpen ? (
-                  <button type="button" className="btn-text" onClick={() => setTraceOpen(true)}>
-                    查看推导轨迹
+                <footer className="result-actions">
+                  <button
+                    type="button"
+                    className="btn-text"
+                    onClick={() => void handleExport("xlsx")}
+                    disabled={exporting !== null}
+                  >
+                    {exporting === "xlsx" ? "导出中…" : "导出 Excel"}
                   </button>
-                ) : null}
+                  {chart ? (
+                    <button
+                      type="button"
+                      className="btn-text"
+                      onClick={() => void handleExport("png")}
+                      disabled={exporting !== null}
+                    >
+                      {exporting === "png" ? "导出中…" : "导出 PNG"}
+                    </button>
+                  ) : null}
+                  {!traceOpen ? (
+                    <button type="button" className="btn-text" onClick={() => setTraceOpen(true)}>
+                      查看推导轨迹
+                    </button>
+                  ) : null}
+                </footer>
               </section>
             ) : null}
 
             {plan && plan.notes?.length ? (
               <p className="plan-notes">说明：{plan.notes.join("；")}</p>
+            ) : null}
+
+            {insights?.attribution ? (
+              <section className="insight-card" aria-label="归因洞察">
+                <header className="insight-head">
+                  <h3>归因洞察 · {insights.attribution.metric}</h3>
+                  <span className="meta-chip">对比 {insights.attribution.period}</span>
+                </header>
+                <div className="dimension-ranking">
+                  {insights.attribution.dimension_ranking.slice(0, 3).map((item) => (
+                    <div className="ranking-row" key={item.dimension}>
+                      <span className="ranking-name">{item.dimension}</span>
+                      <span className="ranking-bar">
+                        <span
+                          className="ranking-fill"
+                          style={{ width: `${Math.max(4, item.importance * 100)}%` }}
+                        />
+                      </span>
+                      <span className="ranking-text">
+                        集中度 {formatPercent(item.importance, 0)}
+                        {item.top_member ? ` · top 成员 ${item.top_member}` : ""}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+                {insights.attribution.notes.length ? (
+                  <ul className="insight-notes">
+                    {insights.attribution.notes.slice(0, 4).map((note) => (
+                      <li key={note}>{note}</li>
+                    ))}
+                  </ul>
+                ) : null}
+                <p className="insight-meta">
+                  可加性口径 · 带符号贡献度 = Δᵢ / Σ|Δᵢ| · 总变化{" "}
+                  {formatNumber(insights.attribution.total_delta)}
+                </p>
+              </section>
+            ) : null}
+
+            {insights?.anomaly && !insights.attribution ? (
+              <section className="insight-card" aria-label="异动结论">
+                <header className="insight-head">
+                  <h3>异动结论</h3>
+                  <span className="meta-chip">
+                    {insights.anomaly.period_count} 个周期
+                  </span>
+                </header>
+                <p className="insight-conclusion">{insights.anomaly.conclusion}</p>
+                {insights.anomaly.notes.length ? (
+                  <ul className="insight-notes">
+                    {insights.anomaly.notes.slice(0, 4).map((note) => (
+                      <li key={note}>{note}</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </section>
+            ) : null}
+
+            {insights?.suggestions?.length ? (
+              <div className="drill-suggestions">
+                <span className="drill-label">下钻建议</span>
+                {insights.suggestions.map((suggestion) => (
+                  <button
+                    type="button"
+                    className="suggestion-chip"
+                    key={suggestion}
+                    onClick={() => void sendMessage(suggestion)}
+                    disabled={busy || executing}
+                  >
+                    {suggestion}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+
+            {mode === "guided" && templates.length ? (
+              <section className="guided-panel" aria-label="引导式模板">
+                <header className="guided-head">
+                  <h3>引导式分析模板</h3>
+                  <p>
+                    LLM 暂不可用。以下模板直接映射为确定性分析计划，不经过模型，
+                    全链路可出结果与图表；模型恢复后会自动切回对话模式。
+                  </p>
+                </header>
+                <div className="guided-grid">
+                  {templates.map((template) => (
+                    <button
+                      type="button"
+                      className="guided-card"
+                      key={template.id}
+                      onClick={() => void runGuidedTemplate(template)}
+                      disabled={busy || executing}
+                    >
+                      <span className="guided-kind">
+                        {GUIDED_KIND_LABELS[template.kind] ?? template.kind}
+                      </span>
+                      <strong>{template.title}</strong>
+                      <span className="guided-desc">{template.description}</span>
+                    </button>
+                  ))}
+                </div>
+              </section>
+            ) : null}
+
+            {share ? (
+              <p className="share-line">
+                只读分享链接：
+                <a href={share.url} target="_blank" rel="noreferrer">
+                  {`${window.location.origin}${share.url}`}
+                </a>
+              </p>
             ) : null}
 
             <div ref={bottomRef} />
