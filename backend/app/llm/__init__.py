@@ -1,5 +1,21 @@
-"""LLM Provider 抽象（P1 交付）。
+"""LLM Provider 抽象：统一结构化输出/流式接口，业务代码不依赖供应商 SDK。"""
 
-统一聊天 / 结构化输出 / 流式接口与令牌计量；业务代码不直接依赖供应商 SDK。
-接口见 ``app.domain.interfaces.LLMProvider``。P0 仅保留目录与接口锚点。
-"""
+from app.llm.base import (
+    LLMError,
+    create_llm_provider,
+    estimate_tokens,
+    extract_json_object,
+    truncate_to_tokens,
+)
+from app.llm.fake import FakeLLMProvider
+from app.llm.openai_compat import OpenAICompatibleProvider
+
+__all__ = [
+    "FakeLLMProvider",
+    "LLMError",
+    "OpenAICompatibleProvider",
+    "create_llm_provider",
+    "estimate_tokens",
+    "extract_json_object",
+    "truncate_to_tokens",
+]

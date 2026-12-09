@@ -1,0 +1,336 @@
+"""Orchestrator：预览确认、执行/缓存、LLM 修订重试与模板降级、多轮上下文。"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+from sqlalchemy import select
+
+from app.domain.orchestrator import OrchestratorServiceImpl
+from app.errors import ConflictError, PlanValidationError, SessionNotFoundError
+from app.jobs.pool import JobManager
+from app.llm import FakeLLMProvider, LLMError
+from app.models.entities import ChatSession, PlanRecord, TraceEntry
+
+
+def _orchestrator(app) -> OrchestratorServiceImpl:
+    orchestrator: OrchestratorServiceImpl = app.state.orchestrator
+    # 单测里不依赖事件循环：让 _submit 直接同步执行，断言确定
+    orchestrator.job_manager = JobManager()
+    return orchestrator
+
+
+def _owner(app):
+    user = app.state.auth.authenticate("owner@example.com", "password123")
+    assert user is not None
+    return user
+
+
+def _other(app):
+    user = app.state.auth.authenticate("other@example.com", "password123")
+    assert user is not None
+    return user
+
+
+def _dataset(app, dataset_id: str):
+    with app.state.session_factory() as db:
+        from app.models.entities import Dataset
+
+        return db.get(Dataset, dataset_id)
+
+
+def _create_session(app, dataset: dict[str, Any]):
+    orchestrator = _orchestrator(app)
+    user = _owner(app)
+    session = orchestrator.create_session(user, _dataset(app, dataset["id"]), None)
+    return orchestrator, user, session
+
+
+def test_preview_flow_executes_and_records_trace(app, sales_dataset) -> None:
+    orchestrator, user, session = _create_session(app, sales_dataset)
+    result = orchestrator.on_user_message(user, session["id"], "上月各渠道收入占比")
+    assert result["plan"] is not None
+    assert result["plan"]["status"] == "pending_confirmation"
+    assert [step["type"] for step in result["plan"]["steps"]] == ["filter", "group_agg", "sort"]
+    plan_id = result["plan"]["id"]
+
+    confirmed = orchestrator.confirm_plan(user, session["id"], plan_id, approved=True)
+    assert confirmed["status"] == "executing"
+    assert confirmed["job_id"]
+
+    with app.state.session_factory() as db:
+        plan = db.get(PlanRecord, plan_id)
+        assert plan is not None and plan.status == "succeeded"
+        traces = db.scalars(
+            select(TraceEntry).where(TraceEntry.plan_id == plan_id).order_by(TraceEntry.sequence)
+        ).all()
+        assert [entry.step_type for entry in traces] == ["filter", "group_agg", "sort"]
+        assert all(entry.status == "succeeded" for entry in traces)
+        # filter/sort 只存行数，不存原始数据行
+        assert traces[0].output_summary.get("rows") == []
+        assert traces[1].output_summary.get("rows")
+        chat = db.get(ChatSession, session["id"])
+        assert {"column": "月份", "op": "eq", "value": "2026-04"} in (chat.filters or [])
+
+    events = app.state.event_bus.replay(session["id"])
+    event_types = [event["type"] for event in events]
+    assert "plan_ready" in event_types
+    assert "step_started" in event_types
+    assert "result" in event_types
+    assert "charts" in event_types
+    assert event_types[-1] == "done"
+    done = events[-1]
+    assert done["data"]["status"] == "succeeded"
+
+    from app.models.entities import ChatMessage
+
+    with app.state.session_factory() as db:
+        messages = db.scalars(
+            select(ChatMessage)
+            .where(ChatMessage.session_id == session["id"], ChatMessage.role == "assistant")
+            .order_by(ChatMessage.created_at)
+        ).all()
+        assert messages
+        assert "电商" in messages[-1].content
+
+
+def test_result_cache_is_used_for_identical_plan(app, sales_dataset) -> None:
+    orchestrator, user, session = _create_session(app, sales_dataset)
+    first = orchestrator.on_user_message(user, session["id"], "上月各渠道收入占比")
+    orchestrator.confirm_plan(user, session["id"], first["plan"]["id"], approved=True)
+
+    second = orchestrator.on_user_message(user, session["id"], "上月各渠道收入占比")
+    orchestrator.confirm_plan(user, session["id"], second["plan"]["id"], approved=True)
+
+    with app.state.session_factory() as db:
+        traces = db.scalars(
+            select(TraceEntry)
+            .where(TraceEntry.plan_id == second["plan"]["id"])
+            .order_by(TraceEntry.sequence)
+        ).all()
+        assert traces
+        assert all(entry.cached for entry in traces)
+
+
+def test_preview_disabled_executes_immediately(app, sales_dataset) -> None:
+    orchestrator, user, session = _create_session(app, sales_dataset)
+    orchestrator.update_session(user, session["id"], preview_enabled=False)
+    result = orchestrator.on_user_message(user, session["id"], "各区域收入")
+    assert result["plan"] is None
+    assert result["job_id"]
+
+    with app.state.session_factory() as db:
+        plan = db.get(PlanRecord, _plan_id_for_job(db, result["job_id"]))
+        assert plan is not None and plan.status == "succeeded"
+
+
+def _plan_id_for_job(db, job_id: str) -> str:
+    from app.models.entities import Job
+
+    job = db.get(Job, job_id)
+    assert job is not None
+    return str(job.payload["plan_id"])
+
+
+def test_cancel_plan_records_no_trace(app, sales_dataset) -> None:
+    orchestrator, user, session = _create_session(app, sales_dataset)
+    result = orchestrator.on_user_message(user, session["id"], "各区域收入")
+    cancelled = orchestrator.confirm_plan(user, session["id"], result["plan"]["id"], approved=False)
+    assert cancelled["status"] == "cancelled"
+    with app.state.session_factory() as db:
+        plan = db.get(PlanRecord, result["plan"]["id"])
+        assert plan.status == "cancelled"
+        assert db.scalars(select(TraceEntry).where(TraceEntry.plan_id == plan.id)).all() == []
+
+
+def test_confirm_rejects_invalid_modified_steps(app, sales_dataset) -> None:
+    orchestrator, user, session = _create_session(app, sales_dataset)
+    result = orchestrator.on_user_message(user, session["id"], "各区域收入")
+    with pytest.raises(PlanValidationError):
+        orchestrator.confirm_plan(
+            user,
+            session["id"],
+            result["plan"]["id"],
+            approved=True,
+            steps=[
+                {
+                    "id": "step_1",
+                    "type": "group_agg",
+                    "dimensions": ["幻觉维度"],
+                    "metrics": [{"column": "收入", "function": "sum"}],
+                }
+            ],
+        )
+    with app.state.session_factory() as db:
+        assert db.get(PlanRecord, result["plan"]["id"]).status == "pending_confirmation"
+
+
+def test_confirm_twice_raises_conflict(app, sales_dataset) -> None:
+    orchestrator, user, session = _create_session(app, sales_dataset)
+    result = orchestrator.on_user_message(user, session["id"], "各区域收入")
+    orchestrator.confirm_plan(user, session["id"], result["plan"]["id"], approved=True)
+    with pytest.raises(ConflictError):
+        orchestrator.confirm_plan(user, session["id"], result["plan"]["id"], approved=True)
+
+
+def test_session_is_isolated_between_users(app, sales_dataset, other_user) -> None:
+    orchestrator, _owner_user, session = _create_session(app, sales_dataset)
+    other = _other(app)
+    with pytest.raises(SessionNotFoundError):
+        orchestrator.on_user_message(other, session["id"], "各区域收入")
+    with pytest.raises(SessionNotFoundError):
+        orchestrator.session_payload(other, session["id"])
+
+
+def test_llm_plan_validation_failure_is_repaired_once(app, sales_dataset) -> None:
+    orchestrator, user, session = _create_session(app, sales_dataset)
+    invalid = {
+        "table": "销售明细",
+        "intent": "query",
+        "steps": [
+            {
+                "id": "step_1",
+                "type": "group_agg",
+                "dimensions": ["渠道"],
+                "metrics": [{"column": "幻觉收入", "function": "sum"}],
+            }
+        ],
+    }
+    valid = {
+        "table": "销售明细",
+        "intent": "query",
+        "steps": [
+            {
+                "id": "step_1",
+                "type": "group_agg",
+                "dimensions": ["渠道"],
+                "metrics": [{"column": "收入", "function": "sum"}],
+            }
+        ],
+    }
+    fake = FakeLLMProvider(responses=[invalid, valid])
+    orchestrator.llm = fake
+    result = orchestrator.on_user_message(user, session["id"], "各渠道收入")
+    assert result["degraded"] is False
+    assert len(fake.calls) == 2
+    repair_text = fake.calls[1]["messages"][-1]["content"]
+    assert "未通过校验" in repair_text
+    assert "幻觉收入" in repair_text
+
+
+def test_llm_invalid_twice_degrades_to_template(app, sales_dataset) -> None:
+    orchestrator, user, session = _create_session(app, sales_dataset)
+    invalid = {
+        "table": "销售明细",
+        "steps": [
+            {
+                "id": "step_1",
+                "type": "group_agg",
+                "dimensions": ["渠道"],
+                "metrics": [{"column": "幻觉收入", "function": "sum"}],
+            }
+        ],
+    }
+    fake = FakeLLMProvider(responses=[invalid, invalid])
+    orchestrator.llm = fake
+    result = orchestrator.on_user_message(user, session["id"], "各渠道收入")
+    assert len(fake.calls) == 2  # 一次修订重试
+    assert result["degraded"] is True
+    assert result["plan"] is not None
+    assert "规则模板" in " ".join(result["notes"])
+
+
+def test_llm_outage_degrades_to_template(app, sales_dataset) -> None:
+    orchestrator, user, session = _create_session(app, sales_dataset)
+    orchestrator.llm = FakeLLMProvider(responses=[LLMError("upstream down", retryable=True)])
+    result = orchestrator.on_user_message(user, session["id"], "上月各渠道收入占比")
+    assert result["degraded"] is True
+    assert result["plan"] is not None
+    assert "规则模板" in " ".join(result["notes"])
+    assert [step["type"] for step in result["plan"]["steps"]] == ["filter", "group_agg", "sort"]
+
+
+def test_insight_plan_forces_preview_even_when_disabled(app, sales_dataset) -> None:
+    orchestrator, user, session = _create_session(app, sales_dataset)
+    orchestrator.update_session(user, session["id"], preview_enabled=False)
+    result = orchestrator.on_user_message(user, session["id"], "为什么收入下降了")
+    assert result["plan"] is not None
+    assert result["plan"]["status"] == "pending_confirmation"
+    assert result["job_id"] is None
+
+
+def test_raw_filter_rows_never_enter_llm_context(app, sales_dataset) -> None:
+    orchestrator, user, session = _create_session(app, sales_dataset)
+    # 无 responses → 计划生成失败并降级模板；texts 用于结论合成
+    fake = FakeLLMProvider(texts=["按渠道汇总完成。"])
+    orchestrator.llm = fake
+    result = orchestrator.on_user_message(user, session["id"], "上月各渠道收入占比")
+    orchestrator.confirm_plan(user, session["id"], result["plan"]["id"], approved=True)
+
+    assert fake.text_calls, "LLM 结论合成应被调用"
+    context = "\n".join(message["content"] for message in fake.text_calls[0])
+    # filter 步骤的明细列（区域/产品）绝不能进入 LLM 上下文；聚合结果（渠道）可以
+    assert "华南" not in context
+    assert "产品B" not in context
+    assert "电商" in context
+
+
+def test_message_budget_rejects_empty_text(app, sales_dataset) -> None:
+    orchestrator, user, session = _create_session(app, sales_dataset)
+    with pytest.raises(Exception) as excinfo:
+        orchestrator.on_user_message(user, session["id"], "   ")
+    assert "不能为空" in str(excinfo.value)
+
+
+def test_job_status_machine_is_persisted(app, sales_dataset) -> None:
+    orchestrator, user, session = _create_session(app, sales_dataset)
+    result = orchestrator.on_user_message(user, session["id"], "各区域收入")
+    confirmed = orchestrator.confirm_plan(user, session["id"], result["plan"]["id"], approved=True)
+    from app.models.entities import Job
+
+    with app.state.session_factory() as db:
+        job = db.get(Job, confirmed["job_id"])
+        assert job is not None
+        assert job.status == "succeeded"
+        assert job.payload["plan_id"] == result["plan"]["id"]
+
+
+def test_interrupted_jobs_are_marked_failed_on_restart(app, sales_dataset) -> None:
+    _orchestrator_instance, _user, session = _create_session(app, sales_dataset)
+    from app.main import _recover_interrupted_jobs
+    from app.models.entities import Job
+
+    with app.state.session_factory() as db:
+        stale_plan = PlanRecord(
+            session_id=session["id"],
+            status="running",
+            plan={"table": "t", "steps": [{"id": "s1", "type": "limit", "n": 1}]},
+            compiled_sql=[],
+        )
+        db.add(stale_plan)
+        db.flush()
+        stale_job = Job(
+            session_id=session["id"],
+            dataset_id=sales_dataset["id"],
+            kind="plan.execute",
+            status="running",
+            payload={"plan_id": stale_plan.id},
+        )
+        db.add(stale_job)
+        db.commit()
+        plan_id, job_id = stale_plan.id, stale_job.id
+
+    _recover_interrupted_jobs(app.state.session_factory)
+    with app.state.session_factory() as db:
+        assert db.get(Job, job_id).status == "failed"
+        assert db.get(PlanRecord, plan_id).status == "failed"
+
+
+def test_session_payload_lists_messages(app, sales_dataset) -> None:
+    orchestrator, user, session = _create_session(app, sales_dataset)
+    orchestrator.on_user_message(user, session["id"], "各区域收入")
+    payload = orchestrator.session_payload(user, session["id"])
+    roles = [message["role"] for message in payload["messages"]]
+    assert roles == ["user", "assistant"]
+    assert payload["dataset_version"] == sales_dataset["version"]

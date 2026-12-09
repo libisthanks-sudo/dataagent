@@ -13,6 +13,7 @@ from app.domain.ingestion import IngestionServiceImpl
 from app.domain.semantics import SemanticsServiceImpl
 from app.main import create_app
 from app.storage.local import LocalStorage
+from tests.helpers import write_sales_workbook
 
 
 def build_settings(tmp_path: Path, **overrides: Any) -> Settings:
@@ -84,3 +85,16 @@ def pipeline(settings: Settings):
     semantics = SemanticsServiceImpl(settings)
     ingestion = IngestionServiceImpl(storage, semantics, settings)
     return storage, ingestion, semantics
+
+
+@pytest.fixture
+def sales_dataset(auth_client: TestClient, tmp_path: Path) -> dict[str, Any]:
+    """登录后上传销售样例，返回 Dataset 响应字典（P1 会话测试复用）。"""
+    path = write_sales_workbook(tmp_path / "销售额.xlsx")
+    with path.open("rb") as handle:
+        response = auth_client.post(
+            "/api/datasets",
+            files={"file": (path.name, handle, "application/octet-stream")},
+        )
+    assert response.status_code == 201, response.text
+    return response.json()["dataset"]

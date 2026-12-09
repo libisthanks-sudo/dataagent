@@ -9,12 +9,14 @@ import app as app_package
 
 DOMAIN_ROOT = Path(app_package.__file__).parent / "domain"
 
-# 允许的跨领域依赖：ingestion → semantics（解析后触发画像）
+# 允许的跨领域依赖（架构文档 2.11）：
+# - ingestion → semantics（解析后触发画像）
+# - orchestrator → {semantics, execution, insight, trust, presentation, platform}
 ALLOWED_CROSS_DOMAIN: dict[str, set[str]] = {
     "ingestion": {"semantics"},
     "semantics": set(),
     "platform": set(),
-    "orchestrator": set(),
+    "orchestrator": {"semantics", "execution", "insight", "trust", "presentation", "platform"},
     "execution": set(),
     "insight": set(),
     "trust": set(),

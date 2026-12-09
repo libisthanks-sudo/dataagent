@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -14,18 +17,27 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import update
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app import __version__, models  # noqa: F401  (注册 ORM 元数据)
 from app.api.routes import auth as auth_routes
 from app.api.routes import datasets as dataset_routes
 from app.api.routes import health as health_routes
+from app.api.routes import sessions as session_routes
 from app.config import Settings, get_settings
 from app.db import Base, build_engine, build_session_factory, prepare_database_dir
+from app.domain.execution import ExecutionServiceImpl
 from app.domain.ingestion.service import IngestionServiceImpl
+from app.domain.orchestrator import OrchestratorServiceImpl
 from app.domain.platform import LocalAuthProvider, PlatformServiceImpl
+from app.domain.presentation import PresentationServiceImpl
 from app.domain.semantics import SemanticsServiceImpl
+from app.domain.trust import TrustServiceImpl
 from app.errors import AppError, ConflictError
+from app.jobs import JobManager, SessionEventBus
+from app.llm import create_llm_provider
+from app.models.entities import Job, PlanRecord
 from app.storage.local import LocalStorage
 
 logger = logging.getLogger("dataagent")
@@ -51,7 +63,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     auth_provider = LocalAuthProvider(session_factory, settings)
     platform = PlatformServiceImpl(session_factory)
     ingestion = IngestionServiceImpl(storage, semantics, settings)
+
+    # ---- P1：执行 / 可信 / 呈现 / 编排 / LLM / 任务池 ----
+    execution = ExecutionServiceImpl(settings)
+    trust = TrustServiceImpl(session_factory)
+    presentation = PresentationServiceImpl()
+    event_bus = SessionEventBus()
+    job_manager = JobManager()
+    llm_provider = create_llm_provider(settings)
+    orchestrator = OrchestratorServiceImpl(
+        settings=settings,
+        session_factory=session_factory,
+        storage=storage,
+        execution=execution,
+        trust=trust,
+        presentation=presentation,
+        platform=platform,
+        event_bus=event_bus,
+        llm=llm_provider,
+        job_manager=job_manager,
+    )
     _ensure_bootstrap_user(auth_provider, settings)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        job_manager.bind_loop(asyncio.get_running_loop())
+        _recover_interrupted_jobs(session_factory)
+        yield
 
     app = FastAPI(
         title="dataagent API",
@@ -60,6 +98,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         docs_url=f"{settings.api_prefix}/docs",
         redoc_url=None,
         openapi_url=f"{settings.api_prefix}/openapi.json",
+        lifespan=lifespan,
     )
     app.state.settings = settings
     app.state.engine = engine
@@ -69,6 +108,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.auth = auth_provider
     app.state.platform = platform
     app.state.ingestion = ingestion
+    app.state.execution = execution
+    app.state.trust = trust
+    app.state.presentation = presentation
+    app.state.event_bus = event_bus
+    app.state.job_manager = job_manager
+    app.state.llm = llm_provider
+    app.state.orchestrator = orchestrator
 
     if settings.cors_origins:
         app.add_middleware(
@@ -101,6 +147,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(health_routes.router)
     app.include_router(auth_routes.router, prefix=prefix)
     app.include_router(dataset_routes.router, prefix=prefix)
+    app.include_router(session_routes.router, prefix=prefix)
 
     @app.api_route(
         f"{prefix}/{{rest:path}}",
@@ -122,6 +169,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             logger.warning("前端构建产物不存在：%s", dist)
 
     return app
+
+
+def _recover_interrupted_jobs(session_factory: Any) -> None:
+    """进程重启后把未完成的 job / plan 标记为 failed（架构文档 2.9）。"""
+    try:
+        with session_factory() as session:
+            session.execute(
+                update(Job)
+                .where(Job.status.in_(["pending", "running"]))
+                .values(status="failed", error="服务重启导致任务中断，请重新发送问题")
+            )
+            session.execute(
+                update(PlanRecord)
+                .where(PlanRecord.status.in_(["confirmed", "running"]))
+                .values(status="failed")
+            )
+            session.commit()
+    except Exception:  # pragma: no cover - 启动恢复失败不阻塞服务
+        logger.exception("恢复中断任务失败")
 
 
 def _ensure_bootstrap_user(auth_provider: LocalAuthProvider, settings: Settings) -> None:
