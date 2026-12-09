@@ -101,6 +101,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(health_routes.router)
     app.include_router(auth_routes.router, prefix=prefix)
     app.include_router(dataset_routes.router, prefix=prefix)
+
+    @app.api_route(
+        f"{prefix}/{{rest:path}}",
+        methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        include_in_schema=False,
+    )
+    def api_not_found(rest: str) -> None:
+        """未匹配的 API 路径返回 JSON 错误信封（不被 SPA 静态托管吞掉）。"""
+        raise AppError(f"接口不存在：{prefix}/{rest}", code="NOT_FOUND", status_code=404)
+
     _register_exception_handlers(app)
 
     if settings.frontend_dist is not None:

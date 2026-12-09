@@ -188,3 +188,22 @@ def test_health(client: TestClient) -> None:
     response = client.get("/healthz")
     assert response.status_code == 200
     assert response.json()["status"] == "ok"
+
+
+def test_missing_dataset_hides_existence(auth_client: TestClient) -> None:
+    response = auth_client.get("/api/datasets/does-not-exist")
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "DATASET_NOT_FOUND"
+
+
+def test_api_404_kept_as_json_with_static_mount(tmp_path: Path) -> None:
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text("<!doctype html><title>dataagent</title>", encoding="utf-8")
+    settings = build_settings(tmp_path, frontend_dist=dist)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        response = client.get("/api/unknown/path")
+        assert response.status_code == 404
+        assert response.json()["error"]["code"] == "NOT_FOUND"
+        assert client.get("/").status_code == 200

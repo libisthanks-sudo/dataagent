@@ -12,7 +12,7 @@ from app.config import Settings
 from app.domain.interfaces import UserIdentity
 from app.domain.platform.auth import LocalAuthProvider
 from app.domain.platform.service import PlatformServiceImpl
-from app.errors import NotFoundError, UnauthorizedError
+from app.errors import AccessDeniedError, UnauthorizedError
 from app.models.entities import Dataset
 
 
@@ -64,7 +64,8 @@ def get_dataset(
     """加载数据集并执行文件级 ACL（全系统唯一强制点）。"""
     dataset = session.get(Dataset, dataset_id)
     if dataset is None:
-        raise NotFoundError("数据集不存在")
+        # 与「无权访问」返回同一错误码，避免通过状态差异探测数据集是否存在
+        raise AccessDeniedError()
     platform.check_access(user, owner_id=dataset.owner_id, dataset_id=dataset.id, mode="read")
     return dataset
 
