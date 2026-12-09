@@ -30,10 +30,12 @@
 │   │   ├── storage/           # StorageService 本地实现
 │   │   └── jobs/              # 异步任务池与 SSE 事件总线
 │   ├── migrations/            # Alembic 迁移
-│   ├── scripts/bench_upload.py
-│   └── tests/                 # 按领域组织的单测
+│   ├── scripts/bench_upload.py  # 上传解析基准
+│   ├── scripts/bench_p3.py      # P3 压测（20 并发 / 50 万行 / 超时降级）
+│   └── tests/                 # 按领域组织的单测（含 P3 归因固定夹具 / 审计 / MVP 自检）
 ├── frontend/                  # React 18 + Vite + TypeScript
 ├── docs/api.md                # REST 契约 v1（冻结）
+├── docs/self-check.md         # P3 加固与 MVP 验收自检报告
 ├── Dockerfile                 # 单容器部署（前端构建产物由后端托管）
 └── .github/workflows/ci.yml   # lint + 单测 + 前端构建
 ```
@@ -172,6 +174,16 @@ python scripts/bench_upload.py --file /path/to/real.xlsx --json
 | xlsx（产品上限行数） | 500,000 × 11 | 35.5MB | **4.96–5.03s** | calamine |
 
 50MB SLO 的瓶颈在 xlsx 单元格解析（openpyxl 慢一个数量级，默认已用 calamine）。500k 行合成基准含 550 万单元格与高基数文本，落在 5s 边界；CSV 与常规密度 xlsx 明显低于目标。解析器接口可插拔（openpyxl / calamine），后续可在不改上层的前提下替换更快的实现。
+
+### P3 压测与验收自检
+
+```bash
+cd backend
+python scripts/bench_p3.py --rows 500000 --concurrency 20   # 20 并发 / 50 万行 / 超时降级
+pytest -q tests/test_mvp_acceptance.py tests/test_attribution_fixtures.py tests/test_audit.py
+```
+
+`docs/self-check.md` 记录三条 MVP 验收标准、SLO 压测实测数据、审计覆盖清单与残余风险。
 
 ## 数据与安全
 
