@@ -45,6 +45,10 @@
 | `VALIDATION_ERROR` | 422 | 请求参数校验失败（`details.errors` 为字段错误列表） |
 | `FILE_PARSE_FAILED` | 422 | 文件解析失败（含逐列转换失败说明，绝不静默错数） |
 | `PROFILE_FAILED` | 422 | 列画像失败 |
+| `SESSION_NOT_FOUND` | 404 | 会话/计划不存在或无权访问（避免泄露存在性） |
+| `DATASET_NOT_READY` | 409 | 数据集仍在处理或失败，不能开始分析 |
+| `PLAN_INVALID` | 422 | 分析计划未通过校验（`details.errors` 为可纠正的逐条错误：幻觉列名 / 非法枚举 / 类型不匹配） |
+| `PLAN_FAILED` | 422 | 计划生成失败（LLM 与规则模板均不可用） |
 | `INTERNAL_ERROR` | 500 | 服务器内部错误 |
 
 ### 1.3 枚举
@@ -299,11 +303,11 @@
 
 ---
 
-## 4. 会话 / 问数（🔒 P1 冻结，未实现）
+## 4. 会话 / 问数 ✅（P1 已实现）
 
-> 以下接口自 P0 冻结；P1 交付时按此实现。字段只增不改。
+> 以下接口自 P0 冻结；P1 按此实现，字段只增不改。
 
-### 4.1 创建会话
+### 4.1 创建会话 ✅
 
 `POST /api/sessions`
 
@@ -311,10 +315,24 @@
 { "dataset_id": "0f3c…", "title": "华东销售分析" }
 ```
 
-`201 Created`：`{ "id": "s1…", "dataset_id": "0f3c…", "dataset_version": 1, "created_at": "…" }`
-会话创建时锁定数据集版本（回放基础）。
+`201 Created`：
 
-### 4.2 发送消息
+```json
+{
+  "id": "s1…", "dataset_id": "0f3c…", "dataset_version": 1,
+  "title": "华东销售分析", "preview_enabled": true,
+  "created_at": "…", "updated_at": "…"
+}
+```
+
+会话创建时锁定数据集版本（回放与结果缓存基础）；`preview_enabled` 为会话级预览开关，默认开启。
+
+### 4.2 会话详情 / 更新设置 ✅
+
+`GET /api/sessions/{session_id}` → 会话对象 + `messages`（`id/role/content/plan_id/created_at`）。
+`PATCH /api/sessions/{session_id}`：`{ "preview_enabled": false }` → 更新后的会话对象。
+
+### 4.3 发送消息 ✅
 
 `POST /api/sessions/{session_id}/messages`
 
@@ -330,15 +348,30 @@
   "plan": {
     "id": "p1…",
     "status": "pending_confirmation",
+    "table": "销售明细",
+    "intent": "query",
+    "degraded": false,
+    "notes": [],
     "steps": [
-      { "id": "step_1", "type": "filter", "summary": "筛选时间 = 上月" },
-      { "id": "step_2", "type": "group_agg", "summary": "按渠道汇总收入" }
+      {
+        "id": "step_1", "type": "filter",
+        "summary": "筛选「月份」= 2026-04",
+        "sql": "WITH step_1 AS (…) SELECT * FROM step_1"
+      },
+      { "id": "step_2", "type": "group_agg", "summary": "按「渠道」分组汇总 求和(收入)", "sql": "…" },
+      { "id": "step_3", "type": "sort", "summary": "按「收入_sum」降序排序", "sql": "…" }
     ]
-  }
+  },
+  "job_id": null,
+  "degraded": false,
+  "notes": []
 }
 ```
 
-### 4.3 确认 / 修改计划
+预览关闭（`preview_enabled=false`）时直接执行：`plan` 为 `null`，返回 `job_id`，执行事件经 SSE 推送。
+洞察类计划（intent 为 `anomaly` / `attribution`）始终强制预览一次。
+
+### 4.4 确认 / 修改计划 ✅
 
 `POST /api/sessions/{session_id}/plans/{plan_id}/confirm`
 
@@ -346,35 +379,77 @@
 { "approved": true, "steps": null }
 ```
 
-`202 Accepted`：执行转入 SSE 推送。
+- `approved=false` → `202 { "status": "cancelled", "plan_id": "…" }`，不执行任何步骤；
+- `steps` 非空 → 用修改后的步骤替换计划（重新校验，失败返回 `422 PLAN_INVALID`）；
+- 确认成功 → `202 { "status": "executing", "plan_id": "…", "job_id": "…" }`，执行转入 SSE 推送。
 
-### 4.4 SSE 事件流
+### 4.5 SSE 事件流 ✅
 
 `GET /api/sessions/{session_id}/stream`（`text/event-stream`）
 
 事件类型（冻结）：`message_delta` / `plan_ready` / `step_started` / `step_done` / `result` / `charts` / `trace_update` / `done` / `error`。
 
+- 帧格式：`id: <seq>` + `event: <type>` + `data: <JSON>`；支持 `Last-Event-ID` 请求头从断点续传；
+- 连接后先回放该会话已产生的事件，再持续推送；空闲每 20s 发送 `: keepalive`；
+- `result` 事件只对聚合/取数类步骤发送（filter/sort 等仅报行数，不推送原始数据行）：
+
 ```
 event: step_started
-data: {"step_id":"step_1","summary":"筛选时间 = 上月"}
+data: {"step_id":"step_1","summary":"筛选「月份」= 2026-04"}
 
 event: result
-data: {"step_id":"step_2","columns":["渠道","收入"],"rows":[["电商",12345.0]],"truncated":false}
+data: {"step_id":"step_2","columns":["渠道","收入_sum"],"rows":[["电商",10100.0]],"total_rows":2,"truncated":false}
+
+event: charts
+data: {"step_id":"step_2","chart":{"type":"bar","option":{…ECharts option…}}}
+
+event: done
+data: {"plan_id":"p1…","job_id":"j1…","status":"succeeded","notes":[]}
 ```
 
-### 4.5 推导轨迹
+`done.status`：`succeeded` / `partial`（部分步骤降级）/ `failed` / `timeout` / `cancelled`。
+单步骤超时（默认 30s）会中止该步，推送已完成步骤的结果 + `error` 与 `done`（`partial`），绝不无限制等待。
 
-`GET /api/sessions/{session_id}/trace` → 每个步骤的计划 JSON、编译 SQL、数据集版本、摘要、行数、耗时、状态。
+### 4.6 推导轨迹 ✅
 
-### 4.6 导出
+`GET /api/sessions/{session_id}/trace`
+
+```json
+{
+  "session_id": "s1…",
+  "dataset_version": 1,
+  "items": [
+    {
+      "step_id": "step_1",
+      "sequence": 0,
+      "step_type": "filter",
+      "summary": "筛选「月份」= 2026-04",
+      "plan_step": { "id": "step_1", "type": "filter", "condition": { "…": "…" } },
+      "sql": "WITH step_1 AS (…) SELECT * FROM step_1",
+      "dataset_version": 1,
+      "output_summary": { "columns": ["…"], "rows": [], "truncated": false },
+      "row_count": 2,
+      "duration_ms": 3,
+      "status": "succeeded",
+      "error": null,
+      "cached": false,
+      "created_at": "…"
+    }
+  ]
+}
+```
+
+轨迹持久化计划 JSON + 编译 SQL + 数据集版本 + 摘要 + 耗时；聚合类步骤保留结果摘要（≤50 行 × ≤10 列），filter/sort 等只保留行数。
+
+### 4.7 导出（🔒 P2 实现）
 
 `POST /api/sessions/{session_id}/export`：`{ "format": "xlsx" | "png", "step_id": "step_2" }` → 文件流（`Content-Disposition: attachment`）。
 
-### 4.7 分享
+### 4.8 分享（🔒 P2 实现）
 
 `POST /api/sessions/{session_id}/share` → `201 { "token": "sh_…", "url": "/share/sh_…" }`
 
-### 4.8 只读回放
+### 4.9 只读回放（🔒 P2 实现）
 
 `GET /share/{token}`（非 `/api` 前缀）→ 只读回放视图（轨迹 + 已存结果，使用锁定快照重执行，结果确定可复现）。
 
@@ -392,3 +467,4 @@ data: {"step_id":"step_2","columns":["渠道","收入"],"rows":[["电商",12345.
 | 日期 | 版本 | 说明 |
 | --- | --- | --- |
 | 2026-12-09 | v1.0 | P0 冻结：认证、数据集上传/列表/详情/画像/删除；会话与洞察接口面冻结待实现 |
+| 2026-12-09 | v1.1 | P1 实现会话/消息/确认/SSE/轨迹；新增会话详情与 `PATCH /api/sessions/{id}`（向后兼容新增）；新增错误码 `SESSION_NOT_FOUND` / `DATASET_NOT_READY` / `PLAN_INVALID` / `PLAN_FAILED`；计划步骤新增 `sql` 字段（只增不改） |

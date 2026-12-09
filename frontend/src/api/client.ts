@@ -1,4 +1,14 @@
-import type { Dataset, DatasetList, Profile, UploadResult, User } from "../types";
+import type {
+  Dataset,
+  DatasetList,
+  MessageCreated,
+  Profile,
+  Session,
+  SessionDetail,
+  TraceItem,
+  UploadResult,
+  User,
+} from "../types";
 
 const API_BASE = "/api";
 
@@ -86,7 +96,49 @@ export const api = {
   },
 
   deleteDataset: (id: string) => request<void>(`/datasets/${id}`, { method: "DELETE" }),
+
+  createSession: (datasetId: string, title?: string) =>
+    request<Session>("/sessions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dataset_id: datasetId, title }),
+    }),
+
+  getSession: (id: string) => request<SessionDetail>(`/sessions/${id}`),
+
+  updateSession: (id: string, previewEnabled: boolean) =>
+    request<Session>(`/sessions/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ preview_enabled: previewEnabled }),
+    }),
+
+  sendMessage: (sessionId: string, text: string) =>
+    request<MessageCreated>(`/sessions/${sessionId}/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    }),
+
+  confirmPlan: (sessionId: string, planId: string, approved: boolean) =>
+    request<{ status: string; plan_id: string; job_id?: string | null }>(
+      `/sessions/${sessionId}/plans/${planId}/confirm`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ approved }),
+      },
+    ),
+
+  getTrace: (sessionId: string) =>
+    request<{ session_id: string; dataset_version: number; items: TraceItem[] }>(
+      `/sessions/${sessionId}/trace`,
+    ),
 };
+
+export function sessionStreamUrl(sessionId: string): string {
+  return `${API_BASE}/sessions/${sessionId}/stream`;
+}
 
 export function errorMessage(error: unknown): string {
   if (error instanceof ApiError) {

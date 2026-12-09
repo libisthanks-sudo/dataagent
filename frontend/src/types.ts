@@ -148,3 +148,88 @@ export interface UploadResult {
   dataset: Dataset;
   profile: Profile;
 }
+
+// ---------------------------------------------------------------------------
+// 会话 / 问数（P1）
+// ---------------------------------------------------------------------------
+
+export interface Session {
+  id: string;
+  dataset_id: string;
+  dataset_version: number;
+  title: string;
+  preview_enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  plan_id: string | null;
+  created_at: string;
+}
+
+export interface SessionDetail extends Session {
+  messages: ChatMessage[];
+}
+
+export interface PlanStepView {
+  id: string;
+  type: string;
+  summary: string;
+  sql?: string | null;
+}
+
+export interface PlanView {
+  id: string;
+  status: string;
+  table?: string | null;
+  intent?: string;
+  rationale?: string | null;
+  degraded?: boolean;
+  notes?: string[];
+  steps: PlanStepView[];
+}
+
+export interface MessageCreated {
+  message_id: string;
+  plan: PlanView | null;
+  job_id: string | null;
+  degraded: boolean;
+  notes: string[];
+}
+
+export interface TraceItem {
+  step_id: string;
+  sequence: number;
+  step_type: string;
+  summary: string;
+  plan_step: Record<string, unknown>;
+  sql: string;
+  dataset_version: number;
+  output_summary: {
+    columns?: string[];
+    rows?: Array<Record<string, unknown>>;
+    truncated?: boolean;
+  };
+  row_count: number;
+  duration_ms: number;
+  status: string;
+  error: string | null;
+  cached: boolean;
+  created_at: string;
+}
+
+export interface ChartSpec {
+  type: "bar" | "line" | "table";
+  option: Record<string, unknown>;
+}
+
+export interface StepRuntimeState {
+  status: "pending" | "running" | "succeeded" | "failed" | "timeout" | "skipped";
+  durationMs?: number;
+  rowCount?: number;
+  error?: string | null;
+}

@@ -54,6 +54,21 @@ Platform = Annotated[PlatformServiceImpl, Depends(get_platform)]
 SettingsDep = Annotated[Settings, Depends(get_settings)]
 
 
+def load_accessible_dataset(
+    dataset_id: str,
+    session: Session,
+    user: UserIdentity,
+    platform: PlatformServiceImpl,
+) -> Dataset:
+    """按 ID 加载数据集并执行文件级 ACL（全系统唯一强制点）。"""
+    dataset = session.get(Dataset, dataset_id)
+    if dataset is None:
+        # 与「无权访问」返回同一错误码，避免通过状态差异探测数据集是否存在
+        raise AccessDeniedError()
+    platform.check_access(user, owner_id=dataset.owner_id, dataset_id=dataset.id, mode="read")
+    return dataset
+
+
 def get_dataset(
     dataset_id: str,
     request: Request,
@@ -61,13 +76,8 @@ def get_dataset(
     user: CurrentUser,
     platform: Platform,
 ) -> Dataset:
-    """加载数据集并执行文件级 ACL（全系统唯一强制点）。"""
-    dataset = session.get(Dataset, dataset_id)
-    if dataset is None:
-        # 与「无权访问」返回同一错误码，避免通过状态差异探测数据集是否存在
-        raise AccessDeniedError()
-    platform.check_access(user, owner_id=dataset.owner_id, dataset_id=dataset.id, mode="read")
-    return dataset
+    """路径参数版本的数据集依赖（上传详情/画像/删除等路由使用）。"""
+    return load_accessible_dataset(dataset_id, session, user, platform)
 
 
 DatasetDep = Annotated[Dataset, Depends(get_dataset)]

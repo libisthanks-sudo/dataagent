@@ -74,6 +74,84 @@ class DatasetUploadOut(BaseModel):
     profile: ProfileOut
 
 
+class SessionCreateRequest(BaseModel):
+    dataset_id: str = Field(min_length=1, max_length=36)
+    title: str | None = Field(default=None, max_length=200)
+
+
+class SessionUpdateRequest(BaseModel):
+    preview_enabled: bool | None = None
+
+
+class SessionMessageOut(BaseModel):
+    id: str
+    role: str
+    content: str
+    plan_id: str | None = None
+    created_at: str
+
+
+class SessionOut(BaseModel):
+    id: str
+    dataset_id: str
+    dataset_version: int
+    title: str
+    preview_enabled: bool
+    created_at: str
+    updated_at: str
+
+
+class SessionDetailOut(SessionOut):
+    messages: list[SessionMessageOut] = Field(default_factory=list)
+
+
+class PlanStepOut(BaseModel):
+    id: str
+    type: str
+    summary: str = ""
+    sql: str | None = None
+
+
+class PlanOut(BaseModel):
+    id: str
+    status: str
+    table: str | None = None
+    intent: str = "query"
+    rationale: str | None = None
+    degraded: bool = False
+    notes: list[str] = Field(default_factory=list)
+    steps: list[PlanStepOut] = Field(default_factory=list)
+
+
+class MessageCreateRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+
+
+class MessageCreatedOut(BaseModel):
+    message_id: str
+    plan: PlanOut | None = None
+    job_id: str | None = None
+    degraded: bool = False
+    notes: list[str] = Field(default_factory=list)
+
+
+class PlanConfirmRequest(BaseModel):
+    approved: bool
+    steps: list[dict[str, Any]] | None = None
+
+
+class PlanConfirmOut(BaseModel):
+    status: str
+    plan_id: str
+    job_id: str | None = None
+
+
+class TraceOut(BaseModel):
+    session_id: str
+    dataset_version: int
+    items: list[dict[str, Any]]
+
+
 class ErrorBody(BaseModel):
     code: str
     message: str
