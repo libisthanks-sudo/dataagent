@@ -1,15 +1,45 @@
-"""Presentation 呈现层：结果 → ECharts 图表 spec / 表格 / xlsx。"""
+"""Presentation 呈现层：结果 → ECharts 图表 spec / 表格 / xlsx / png。
+
+- 图表规格是确定性的纯函数，前端直接用 ECharts 渲染；
+- 归因结果（attribute）输出**贡献瀑布图**：正贡献向上、负贡献向下，末端给出
+  合计，配合证据表可核对「Δ 是怎么被各维度成员拆掉的」；
+- 导出层提供会话级 xlsx（多 Sheet）与图表 png；PNG 用 Pillow 在服务端渲染，
+  不依赖浏览器（分享页/API 下载均可复现）。
+"""
 
 from __future__ import annotations
 
+import math
+import re
+from collections import OrderedDict
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 from openpyxl import Workbook
+from openpyxl.styles import Font
+from openpyxl.utils import get_column_letter
+from PIL import Image, ImageDraw, ImageFont
 
 from app.domain.interfaces import ExecutionStepResult, PresentationService
 
 _MAX_CHART_POINTS = 50
+_MAX_WATERFALL_MEMBERS = 10
+_INVALID_SHEET_CHARS = re.compile(r"[\[\]:*?/\\]")
+_CANVAS_WIDTH = 1200
+_CANVAS_HEIGHT = 720
+_COLORS = ["#4c6ef5", "#12b886", "#fab005", "#e64980", "#7950f2", "#15aabf"]
+_FONT_CANDIDATES = (
+    "/System/Library/Fonts/PingFang.ttc",
+    "/System/Library/Fonts/STHeiti Light.ttc",
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "C:/Windows/Fonts/msyh.ttc",
+    "C:/Windows/Fonts/simhei.ttf",
+)
 
 
 class PresentationServiceImpl(PresentationService):
@@ -17,10 +47,14 @@ class PresentationServiceImpl(PresentationService):
         """把已规整的步骤结果转成 ECharts option。
 
         规则（确定性）：
+        - 归因结果 → 贡献瀑布图（按维度重要性选维度，成员按 |Δ| 排序）；
         - 时间/类别列作为 X 轴，数值列作为系列；
         - 无类别列时用行号；
         - 单类别 + 单数值且行数 ≤ 12 时前端可切换饼图（type 提示仍为 bar）。
         """
+        if _is_attribution(step_result):
+            return _waterfall_spec(step_result)
+
         columns = list(step_result.columns) or (
             list(step_result.rows[0].keys()) if step_result.rows else []
         )
@@ -69,18 +103,265 @@ class PresentationServiceImpl(PresentationService):
         }
         return {"type": chart_type, "option": option}
 
+    # ------------------------------------------------------------------
+    # Excel 导出
+    # ------------------------------------------------------------------
     def export_xlsx(self, step_result: ExecutionStepResult, target: Path) -> Path:
+        return self.export_workbook([("分析结果", step_result)], target)
+
+    def export_workbook(
+        self,
+        sheets: list[tuple[str, ExecutionStepResult]],
+        target: Path,
+        *,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> Path:
+        """会话级导出：说明页 + 每个分析步骤一个 Sheet（证据表）。"""
         target = Path(target)
         target.parent.mkdir(parents=True, exist_ok=True)
         workbook = Workbook()
-        worksheet = workbook.active
-        worksheet.title = "分析结果"
-        columns = step_result.columns or (list(step_result.rows[0]) if step_result.rows else [])
-        worksheet.append(columns)
-        for row in step_result.rows:
-            worksheet.append([row.get(column) for column in columns])
+        default = workbook.active
+        workbook.remove(default)
+
+        if metadata:
+            info = workbook.create_sheet("会话说明")
+            info.append(["项目", "值"])
+            for key, value in metadata.items():
+                info.append([str(key), str(value)])
+            info.column_dimensions["A"].width = 20
+            info.column_dimensions["B"].width = 80
+            for cell in info[1]:
+                cell.font = Font(bold=True)
+
+        used_titles: set[str] = {"会话说明"}
+        for title, result in sheets:
+            sheet_title = _sheet_title(str(title), used_titles)
+            worksheet = workbook.create_sheet(sheet_title)
+            columns = result.columns or (list(result.rows[0]) if result.rows else [])
+            worksheet.append(columns)
+            for cell in worksheet[1]:
+                cell.font = Font(bold=True)
+            for row in result.rows:
+                worksheet.append([_cell_value(row.get(column)) for column in columns])
+            for index, column in enumerate(columns, start=1):
+                worksheet.column_dimensions[get_column_letter(index)].width = min(
+                    40, max(12, len(str(column)) + 4)
+                )
+
+        if not workbook.sheetnames:
+            workbook.create_sheet("空结果")
         workbook.save(target)
         return target
+
+    # ------------------------------------------------------------------
+    # PNG 导出（服务端渲染，分享/API 下载可用）
+    # ------------------------------------------------------------------
+    def export_png(self, chart: Mapping[str, Any], target: Path, *, title: str = "") -> Path:
+        target = Path(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        image = Image.new("RGB", (_CANVAS_WIDTH, _CANVAS_HEIGHT), "white")
+        draw = ImageDraw.Draw(image)
+        title_font = _load_font(28)
+        label_font = _load_font(18)
+        small_font = _load_font(14)
+
+        heading = title or "dataagent 分析图表"
+        draw.text((40, 24), heading, fill="#212529", font=title_font)
+        option = chart.get("option") if isinstance(chart, Mapping) else None
+        if not isinstance(option, Mapping):
+            draw.text((40, 100), "该结果没有可导出的图表。", fill="#868e96", font=label_font)
+            image.save(target, format="PNG")
+            return target
+
+        categories = _extract_categories(option)
+        series = _extract_series(option)
+        if not categories or not series:
+            draw.text((40, 100), "该结果没有可导出的图表。", fill="#868e96", font=label_font)
+            image.save(target, format="PNG")
+            return target
+
+        positions = _stack_positions(series, len(categories))
+        visible = [index for index, item in enumerate(series) if not item["transparent"]]
+        all_bounds = [
+            bound
+            for per_series in positions
+            for pair in per_series
+            if pair is not None
+            for bound in pair
+        ]
+        if not all_bounds:
+            draw.text((40, 100), "该结果没有可导出的数值。", fill="#868e96", font=label_font)
+            image.save(target, format="PNG")
+            return target
+
+        left, right, top, bottom = 110, 50, 110, 130
+        plot_width = _CANVAS_WIDTH - left - right
+        plot_height = _CANVAS_HEIGHT - top - bottom
+        minimum = min(0.0, min(all_bounds))
+        maximum = max(0.0, max(all_bounds))
+        if math.isclose(minimum, maximum):
+            maximum = minimum + 1.0
+        span = maximum - minimum
+
+        def y_of(value: float) -> float:
+            return top + plot_height - (value - minimum) / span * plot_height
+
+        # 网格与 Y 轴刻度
+        for index in range(5):
+            value = minimum + span * index / 4
+            y = y_of(value)
+            draw.line((left, y, left + plot_width, y), fill="#e9ecef", width=1)
+            draw.text((12, y - 9), _compact_number(value), fill="#868e96", font=small_font)
+
+        baseline = y_of(0.0)
+        draw.line((left, baseline, left + plot_width, baseline), fill="#495057", width=2)
+        draw.line((left, top, left, top + plot_height), fill="#495057", width=1)
+
+        group_width = plot_width / max(1, len(categories))
+        visible_count = max(1, len(visible))
+        bar_width = max(4.0, min(48.0, group_width / (visible_count + 0.6)))
+        for category_index, category in enumerate(categories):
+            group_left = left + category_index * group_width
+            for visible_rank, series_index in enumerate(visible):
+                pair = positions[series_index][category_index]
+                if pair is None:
+                    continue
+                start, end = pair
+                x = (
+                    group_left
+                    + group_width / 2
+                    - (visible_count * bar_width) / 2
+                    + visible_rank * bar_width
+                )
+                upper = min(y_of(start), y_of(end))
+                lower = max(y_of(start), y_of(end))
+                if lower - upper < 1:
+                    lower = upper + 1
+                color = series[series_index]["color"] or _COLORS[visible_rank % len(_COLORS)]
+                draw.rectangle((x, upper, x + bar_width - 2, lower), fill=color)
+            label = str(category)
+            if len(label) > 14:
+                label = label[:13] + "…"
+            draw.text(
+                (group_left + 4, top + plot_height + 12),
+                label,
+                fill="#495057",
+                font=small_font,
+            )
+
+        # 图例（跳过瀑布图的透明辅助系列）
+        legend_x = left
+        for rank, series_index in enumerate(visible):
+            item = series[series_index]
+            color = item["color"] or _COLORS[rank % len(_COLORS)]
+            draw.rectangle((legend_x, 74, legend_x + 14, 88), fill=color)
+            draw.text((legend_x + 20, 70), str(item["name"]), fill="#495057", font=small_font)
+            legend_x += 30 + len(str(item["name"])) * 14
+
+        image.save(target, format="PNG")
+        return target
+
+
+# ---------------------------------------------------------------------------
+# 图表工具
+# ---------------------------------------------------------------------------
+
+
+def _is_attribution(result: ExecutionStepResult) -> bool:
+    columns = set(result.columns)
+    return result.step_type == "attribute" or {
+        "dimension",
+        "member",
+        "delta",
+        "contribution",
+    }.issubset(columns)
+
+
+def _waterfall_spec(result: ExecutionStepResult) -> dict[str, Any]:
+    """贡献瀑布图：按维度重要性选维度，成员按 |Δ| 排序取前 10。"""
+    grouped: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
+    for row in result.rows:
+        dimension = str(row.get("dimension") or "维度")
+        grouped.setdefault(dimension, []).append(dict(row))
+    if not grouped:
+        return {
+            "type": "waterfall",
+            "option": {"xAxis": {"type": "category", "data": []}, "series": []},
+        }
+
+    def importance(items: list[dict[str, Any]]) -> float:
+        gross = sum(abs(_as_number(item.get("delta")) or 0.0) for item in items)
+        if gross <= 0:
+            return 0.0
+        top = max(abs(_as_number(item.get("delta")) or 0.0) for item in items)
+        return top / gross
+
+    dimension = max(grouped, key=lambda name: (importance(grouped[name]), len(grouped[name])))
+    items = sorted(
+        grouped[dimension],
+        key=lambda item: abs(_as_number(item.get("delta")) or 0.0),
+        reverse=True,
+    )[:_MAX_WATERFALL_MEMBERS]
+    members = [str(item.get("member") or "—") for item in items]
+    deltas = [_as_number(item.get("delta")) or 0.0 for item in items]
+    total = _as_number(items[0].get("dimension_delta")) if items else None
+    if total is None:
+        total = sum(deltas)
+
+    categories = [*members, "合计"]
+    helper: list[float | str] = []
+    positive: list[float | str] = []
+    negative: list[float | str] = []
+    running = 0.0
+    for delta in deltas:
+        if delta >= 0:
+            helper.append(round(running, 6))
+            positive.append(round(delta, 6))
+            negative.append("-")
+            running += delta
+        else:
+            running += delta
+            helper.append(round(running, 6))
+            positive.append("-")
+            negative.append(round(abs(delta), 6))
+    helper.append(0.0)
+    positive.append(round(total, 6) if total >= 0 else "-")
+    negative.append(round(abs(total), 6) if total < 0 else "-")
+
+    option: dict[str, Any] = {
+        "title": {"text": f"贡献瀑布图 · {dimension}", "left": "center", "top": 0},
+        "tooltip": {"trigger": "axis", "axisPointer": {"type": "shadow"}},
+        "legend": {"top": 28, "data": ["增加", "减少"]},
+        "grid": {"left": 16, "right": 24, "top": 72, "bottom": 16, "containLabel": True},
+        "xAxis": {"type": "category", "data": categories, "axisLabel": {"interval": 0}},
+        "yAxis": {"type": "value"},
+        "series": [
+            {
+                "name": "辅助",
+                "type": "bar",
+                "stack": "total",
+                "itemStyle": {"color": "transparent"},
+                "emphasis": {"itemStyle": {"color": "transparent"}},
+                "data": helper,
+                "silent": True,
+            },
+            {
+                "name": "增加",
+                "type": "bar",
+                "stack": "total",
+                "itemStyle": {"color": "#2f9e44"},
+                "data": positive,
+            },
+            {
+                "name": "减少",
+                "type": "bar",
+                "stack": "total",
+                "itemStyle": {"color": "#e03131"},
+                "data": negative,
+            },
+        ],
+    }
+    return {"type": "waterfall", "option": option}
 
 
 def _is_numeric_column(rows: list[dict[str, Any]], column: str) -> bool:
@@ -111,6 +392,116 @@ def _is_period_like(value: str) -> bool:
     text = value.strip()
     parts = text.replace("/", "-").split("-")
     return len(parts) >= 2 and parts[0].isdigit() and len(parts[0]) == 4
+
+
+def _sheet_title(title: str, used: set[str]) -> str:
+    cleaned = _INVALID_SHEET_CHARS.sub(" ", title).strip() or "分析结果"
+    cleaned = cleaned[:31]
+    candidate = cleaned
+    index = 2
+    while candidate in used:
+        suffix = f"-{index}"
+        candidate = f"{cleaned[: 31 - len(suffix)]}{suffix}"
+        index += 1
+    used.add(candidate)
+    return candidate
+
+
+def _cell_value(value: Any) -> Any:
+    if isinstance(value, (list, dict)):
+        import json
+
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
+        return None
+    return value
+
+
+# ---------------------------------------------------------------------------
+# PNG 工具
+# ---------------------------------------------------------------------------
+
+
+def _load_font(size: int) -> ImageFont.ImageFont:
+    for candidate in _FONT_CANDIDATES:
+        try:
+            return ImageFont.truetype(candidate, size=size)
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+
+def _extract_categories(option: Mapping[str, Any]) -> list[Any]:
+    axis = option.get("xAxis")
+    if isinstance(axis, Mapping):
+        data = axis.get("data")
+        if isinstance(data, list):
+            return data
+    return []
+
+
+def _extract_series(option: Mapping[str, Any]) -> list[dict[str, Any]]:
+    raw = option.get("series")
+    if not isinstance(raw, list):
+        return []
+    series: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        name = str(item.get("name") or "")
+        style = item.get("itemStyle")
+        color = None
+        if isinstance(style, Mapping) and isinstance(style.get("color"), str):
+            color = str(style["color"])
+        data = item.get("data")
+        if not isinstance(data, list):
+            continue
+        values = [_as_number(value) for value in data]
+        if not any(value is not None for value in values):
+            continue
+        series.append(
+            {
+                "name": name,
+                "values": values,
+                "color": color,
+                "transparent": name == "辅助" or color == "transparent",
+                "stack": str(item.get("stack") or ""),
+            }
+        )
+    return series
+
+
+def _stack_positions(
+    series: list[dict[str, Any]], category_count: int
+) -> list[list[tuple[float, float] | None]]:
+    """按 ECharts 的 stack 语义计算每个柱的 [底, 顶] 坐标。
+
+    瀑布图的透明辅助系列携带累计起点，正/负贡献系列叠加在其上；
+    普通柱状图的每个系列从 0 起画。
+    """
+    positions: list[list[tuple[float, float] | None]] = [[None] * category_count for _ in series]
+    for category_index in range(category_count):
+        running: dict[str, float] = {}
+        for index, item in enumerate(series):
+            value = item["values"][category_index] if category_index < len(item["values"]) else None
+            if value is None:
+                continue
+            stack = item["stack"] or f"__series_{index}"
+            start = running.get(stack, 0.0)
+            end = start + float(value)
+            running[stack] = end
+            positions[index][category_index] = (start, end)
+    return positions
+
+
+def _compact_number(value: float) -> str:
+    if abs(value) >= 1_000_000:
+        return f"{value / 1_000_000:.1f}M"
+    if abs(value) >= 1_000:
+        return f"{value / 1_000:.1f}K"
+    if value.is_integer():
+        return str(int(value))
+    return f"{value:.1f}"
 
 
 __all__ = ["PresentationServiceImpl"]
