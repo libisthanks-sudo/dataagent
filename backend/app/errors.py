@@ -95,3 +95,43 @@ class InvalidCredentialsError(UnauthorizedError):
 
     def __init__(self, message: str = "邮箱或密码不正确") -> None:
         super().__init__(message)
+
+
+class SessionNotFoundError(NotFoundError):
+    """会话不存在或不属于当前用户（与数据集同样不泄露存在性）。"""
+
+    code = "SESSION_NOT_FOUND"
+
+    def __init__(self, message: str = "会话不存在或无权访问") -> None:
+        super().__init__(message)
+
+
+class PlanValidationError(AppError):
+    """分析计划未通过语义校验（幻觉列名 / 非法枚举 / 类型不匹配等）。
+
+    ``details["errors"]`` 为可逐条展示的校验错误，可直接反馈给 LLM 做一次修订。
+    """
+
+    status_code = 422
+    code = "PLAN_INVALID"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {"errors": []}
+        payload.update(details or {})
+        super().__init__(message, details=payload)
+
+    @property
+    def errors(self) -> list[dict[str, Any]]:
+        return list(self.details.get("errors") or [])
+
+
+class PlanGenerationError(AppError):
+    """计划生成失败（LLM 不可用或多次修订后仍不合法）。"""
+
+    status_code = 422
+    code = "PLAN_FAILED"

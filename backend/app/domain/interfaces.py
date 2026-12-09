@@ -9,7 +9,7 @@ presentation, platform}``，``ingestion → semantics``（解析后触发画像�
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterable, Iterable, Mapping
+from collections.abc import AsyncIterable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO, Literal, Protocol
@@ -132,6 +132,10 @@ class ExecutionStepResult:
     row_count: int
     truncated: bool
     duration_ms: int
+    columns: list[str] = field(default_factory=list)
+    status: str = "succeeded"  # succeeded / failed / timeout / skipped
+    error: str | None = None
+    step_type: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -156,6 +160,8 @@ class StorageService(Protocol):
     def parquet_path(self, dataset_id: str, table_key: str) -> Path: ...
 
     def relative(self, path: Path) -> str: ...
+
+    def resolve(self, relative_path: str) -> Path: ...
 
     def delete_dataset(self, dataset_id: str) -> None: ...
 
@@ -200,7 +206,18 @@ class ExecutionService(Protocol):
 
     def compile(self, plan: Mapping[str, Any], profile: Mapping[str, Any]) -> list[str]: ...
 
-    def execute(self, sqls: list[str], dataset: DatasetArtifact) -> list[ExecutionStepResult]: ...
+    def execute(
+        self,
+        sqls: list[str],
+        dataset: DatasetArtifact,
+        *,
+        step_ids: list[str] | None = None,
+        step_types: list[str] | None = None,
+        on_step_start: Callable[[int, str], None] | None = None,
+        on_step_done: Callable[[ExecutionStepResult], None] | None = None,
+    ) -> list[ExecutionStepResult]:
+        """按顺序执行编译后的 SQL；单步骤超时即中止该步并返回已完成部分。"""
+        ...
 
 
 # ---------------------------------------------------------------------------
@@ -245,7 +262,23 @@ class InsightService(Protocol):
 class TrustService(Protocol):
     def record_trace(self, step_result: ExecutionStepResult) -> None: ...
 
+    def record_step(
+        self,
+        *,
+        session_id: str,
+        plan_id: str,
+        dataset_version: int,
+        sequence: int,
+        step: Mapping[str, Any],
+        result: ExecutionStepResult,
+        cached: bool = False,
+    ) -> None:
+        """持久化单步轨迹：计划 JSON + 编译 SQL + 输入/输出摘要 + 耗时。"""
+        ...
+
     def replay(self, session_id: str, step_ids: list[str]) -> list[ExecutionStepResult]: ...
+
+    def list_trace(self, session_id: str) -> list[dict[str, Any]]: ...
 
     def preview_policy(self, session_id: str, plan: Mapping[str, Any]) -> bool: ...
 
@@ -325,6 +358,13 @@ class LLMProvider(Protocol):
         json_schema: Mapping[str, Any] | None = None,
         budget: Mapping[str, int] | None = None,
     ) -> dict[str, Any]: ...
+
+    def complete_text(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        budget: Mapping[str, int] | None = None,
+    ) -> str: ...
 
     def stream(self, messages: list[dict[str, str]]) -> AsyncIterable[str]: ...
 

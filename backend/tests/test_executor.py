@@ -1,0 +1,124 @@
+"""DuckDB 执行器：结果规整、截断、失败/超时降级。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import duckdb
+
+from app.config import Settings
+from app.domain.execution import ExecutionServiceImpl
+from app.domain.interfaces import DatasetArtifact, TableArtifact
+
+
+def _artifact(parquet: Path, *, row_count: int = 1) -> DatasetArtifact:
+    return DatasetArtifact(
+        dataset_id="d1",
+        version=1,
+        tables=[
+            TableArtifact(
+                position=1,
+                name="宽表",
+                internal_name="table_1",
+                parquet_path=parquet,
+                row_count=row_count,
+            )
+        ],
+    )
+
+
+def _wide_parquet(path: Path, *, rows: int = 60, columns: int = 12) -> Path:
+    connection = duckdb.connect()
+    try:
+        definitions = ", ".join(f'"c{index}" DOUBLE' for index in range(columns))
+        connection.execute(f'CREATE TABLE "table_1" (id INTEGER, {definitions})')
+        segment = ", ".join("?" for _ in range(columns + 1))
+        data = [[row, *[row + index / 1000 for index in range(columns)]] for row in range(rows)]
+        connection.executemany(f'INSERT INTO "table_1" VALUES ({segment})', data)
+        connection.execute(f"COPY \"table_1\" TO '{path}' (FORMAT PARQUET, COMPRESSION ZSTD)")
+    finally:
+        connection.close()
+    return path
+
+
+def test_rows_and_columns_are_truncated(tmp_path: Path) -> None:
+    parquet = _wide_parquet(tmp_path / "wide.parquet", rows=60, columns=12)
+    settings = Settings(
+        database_url="sqlite:///:memory:", result_max_rows=50, result_max_columns=10
+    )
+    service = ExecutionServiceImpl(settings)
+    sql = 'SELECT * FROM "table_1"'
+    result = service.execute([sql], _artifact(parquet, row_count=60))[0]
+    assert result.status == "succeeded"
+    assert len(result.rows) == 50
+    assert len(result.columns) == 10
+    assert result.truncated is True
+    assert result.row_count == 51  # 多取一行用于判定截断
+
+
+def test_values_are_normalized(tmp_path: Path) -> None:
+    parquet = tmp_path / "values.parquet"
+    connection = duckdb.connect()
+    try:
+        connection.execute(
+            'CREATE TABLE "table_1" (d DATE, t TIMESTAMP, v DOUBLE, b BOOLEAN, s VARCHAR)'
+        )
+        connection.execute(
+            'INSERT INTO "table_1" VALUES '
+            "(DATE '2026-01-02', TIMESTAMP '2026-01-02 03:04:05', 0.123456789, TRUE, '华东')"
+        )
+        connection.execute(f"COPY \"table_1\" TO '{parquet}' (FORMAT PARQUET)")
+    finally:
+        connection.close()
+    service = ExecutionServiceImpl(Settings(database_url="sqlite:///:memory:"))
+    row = service.execute(['SELECT * FROM "table_1"'], _artifact(parquet))[0].rows[0]
+    assert row["d"] == "2026-01-02"
+    assert row["t"] == "2026-01-02 03:04:05"
+    assert row["v"] == 0.123457  # 保留 6 位小数
+    assert row["b"] is True
+    assert row["s"] == "华东"
+
+
+def test_failed_step_marks_following_skipped(tmp_path: Path) -> None:
+    parquet = _wide_parquet(tmp_path / "wide.parquet")
+    service = ExecutionServiceImpl(Settings(database_url="sqlite:///:memory:"))
+    results = service.execute(
+        ['SELECT * FROM "missing_table"', 'SELECT * FROM "table_1"'],
+        _artifact(parquet),
+        step_ids=["step_1", "step_2"],
+        step_types=["filter", "group_agg"],
+    )
+    assert results[0].status == "failed"
+    assert results[0].error
+    assert results[1].status == "skipped"
+    assert results[1].step_type == "group_agg"
+
+
+def test_step_timeout_interrupts_query(tmp_path: Path) -> None:
+    parquet = _wide_parquet(tmp_path / "wide.parquet")
+    service = ExecutionServiceImpl(
+        Settings(database_url="sqlite:///:memory:", step_timeout_seconds=0.2)
+    )
+    results = service.execute(
+        ["SELECT count(*) FROM range(1000000000000) r1, range(1000) r2"],
+        _artifact(parquet),
+        step_ids=["slow"],
+    )
+    assert results[0].status == "timeout"
+    assert "超时" in (results[0].error or "")
+
+
+def test_callbacks_fire_for_each_step(tmp_path: Path) -> None:
+    parquet = _wide_parquet(tmp_path / "wide.parquet")
+    service = ExecutionServiceImpl(Settings(database_url="sqlite:///:memory:"))
+    started: list[tuple[int, str]] = []
+    done: list[str] = []
+    service.execute(
+        ['SELECT * FROM "table_1" LIMIT 1', 'SELECT * FROM "table_1" LIMIT 2'],
+        _artifact(parquet),
+        step_ids=["s1", "s2"],
+        on_step_start=lambda index, step_id: started.append((index, step_id)),
+        on_step_done=lambda result: done.append(result.step_id),
+    )
+    assert started == [(0, "s1"), (1, "s2")]
+    assert done == ["s1", "s2"]

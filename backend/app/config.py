@@ -61,6 +61,29 @@ class Settings(BaseSettings):
     bootstrap_password: str | None = None
     bootstrap_display_name: str = "管理员"
 
+    # ---- 执行 / 结果 ----
+    step_timeout_seconds: float = 30.0  # 单步骤超时（架构文档 2.9）
+    result_max_rows: int = 50  # 进入上下文/响应的最大行数
+    result_max_columns: int = 10  # 最大列数
+    result_float_decimals: int = 6  # 数值保留的有效小数位
+    export_max_rows: int = 50_000  # export 步骤单次取数上限
+    cache_ttl_seconds: int = 3600  # 执行结果缓存 TTL
+    max_plan_steps: int = 20  # 计划步骤数上限（攻击面约束）
+
+    # ---- LLM（OpenAI 兼容协议；未配置 api_key 时走引导式模板降级） ----
+    llm_base_url: str = "https://api.openai.com/v1"
+    llm_api_key: str | None = None
+    llm_model: str = "gpt-4o-mini"
+    llm_timeout_seconds: float = 60.0
+    llm_input_token_budget: int = 16_000  # 输入 ≤ 16K（架构文档 2.6）
+    llm_output_token_budget: int = 4_096  # 输出 ≤ 4K
+    llm_profile_token_budget: int = 3_000  # 画像压缩上限
+    llm_result_token_budget: int = 4_000  # 中间结果压缩上限
+    llm_history_turns: int = 6  # 最多保留的历史轮次
+    llm_temperature: float = 0.1
+    llm_plan_repair_attempts: int = 1  # 校验失败反馈 LLM 做一次修订（架构文档 2.3）
+    llm_answer_stream_chunk: int = 48  # 本地降级回答的伪流式分片长度
+
     # ---- CORS（本地前后端分离开发） ----
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
 
